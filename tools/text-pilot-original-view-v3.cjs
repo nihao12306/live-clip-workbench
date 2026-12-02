@@ -1,0 +1,17 @@
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+const root='D:/codex/outputs/live-text-pilot-20261106';
+const read=n=>JSON.parse(fs.readFileSync(path.join(root,n),'utf8'));
+const units=read('test-input.json').units,topics=read('selected-topics-v2.json');
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const time=ms=>{const s=Math.floor(ms/1000);return [Math.floor(s/3600),Math.floor(s/60%60),s%60].map(v=>String(v).padStart(2,'0')).join(':')};
+let verified=0;
+function sourceParagraph(u,t){const p=[t.hook,...t.body].find(p=>p.id===u.id);let out='',last=0;for(const[a,b]of p?.ranges||[]){out+=esc(u.text.slice(last,a))+`<span class="${p===t.hook?'green':'purple'}">${esc(u.text.slice(a,b))}</span>`;last=b;}out+=esc(u.text.slice(last));assert.equal(out.replace(/<\/?span[^>]*>/g,''),esc(u.text));verified++;if(u.id==='S067'){assert(out.endsWith('，对吧？'));assert(!out.includes('对吧？</span>'));}return `<p data-source-id="${u.id}">${out}</p>`;}
+function article(t){const ids=[t.hook,...t.body].map(x=>Number(x.id.slice(1)));const lo=t.title==='银行柜员'?16:Math.min(...ids),hi=Math.max(...ids);const selected=units.filter(u=>Number(u.id.slice(1))>=lo&&Number(u.id.slice(1))<=hi);return `<article><h2>${esc(t.title)}</h2><div class="time">原直播来源：约 ${time(selected[0].startMs)}—${time(selected.at(-1).endMs)}</div><p class="note">以下按原直播顺序完整显示此范围。绿色提到成片开头，原位置不重复；紫色留作正文；无高亮的字句不剪入成片。内部删句不另加逐句时间标签。</p><details><summary>标题候选（沿用 B 组，尚未选定）</summary>${t.titles.map((x,i)=>`<p>${i+1}. ${esc(x.text)}</p>`).join('')}</details><h3>原文标注稿｜直接交给剪辑看的正文</h3><div class="source">${selected.map(u=>sourceParagraph(u,t)).join('')}</div></article>`;}
+const css=`<style>*{box-sizing:border-box;font-family:SimHei,'黑体',sans-serif}body{max-width:1000px;margin:auto;padding:28px;background:#f6f5f1;color:#20272d;line-height:1.9}article{padding:28px;background:white;border:1px solid #ddd;border-radius:12px;margin:24px 0}.source{font-size:18px}.source p{margin:15px 0}.purple{background:#e8d5fc}.green{background:#9de28c}.time{font-weight:bold}.note{font-size:14px;color:#56635e}summary{cursor:pointer;padding:10px;background:#f0f3f0}h2{margin-top:0}</style>`;
+function page(title,ts){return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>${css}<h1>${title}</h1><p>人工校准稿 v3：保留完整原文，只改变高亮，不把不选用的字从正文删除。不使用删除线。正文已直接展开，绿色＝开头，紫色＝保留，无高亮＝不选用。</p><p class="note">本版只纠正交付呈现方式，未重新调用模型或改变 v2 的选材结果。原转写中的疑似错字仍保留。</p>${ts.map(article).join('')}</html>`;}
+fs.writeFileSync(path.join(root,'银行与精算_原文标注稿_v3.html'),page('银行与精算｜原文标注稿',topics));
+fs.writeFileSync(path.join(root,'银行柜员_原文标注稿_v3.html'),page('银行柜员｜原文标注稿',[topics[0]]));
+const rules=read('rules-v2.json');rules.version=3;rules.constraints=rules.constraints.filter(x=>!x.includes('在原稿对照里'));rules.constraints.push('默认正文必须显示所选来源范围完整原文，口癖与弃用句保留在原位置且无高亮，不能只展示已选文字。','原文标注稿是剪辑交付主视图，不能折叠成对照附件；高亮边界表达保留的起止字。','来源时间按连续范围合并，非连续范围分别标注；内部仍保存精细来源映射。');
+fs.writeFileSync(path.join(root,'rules-v3.json'),JSON.stringify(rules,null,2));
+fs.writeFileSync(path.join(root,'user-feedback-v3.json'),JSON.stringify({confirmed:'删口癖指取消高亮，不是删除正文文字；正文必须保留完整原文，方便剪辑识别切点。',scope:'交付呈现修正；未部署生产工作台',validation:{paragraphsChecked:verified,originalTextPreserved:true,fillerDuiBaVisibleWithoutHighlight:true}},null,2));
+console.log(JSON.stringify({paragraphsChecked:verified,originalTextPreserved:true,fillerDuiBaVisibleWithoutHighlight:true}));
