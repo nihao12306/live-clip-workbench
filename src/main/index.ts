@@ -48,7 +48,7 @@ import { TextWorkbench } from "./text-workbench";
 import { TextSources } from "./text-sources";
 import { createSourceFetch } from "./source-http";
 import { originalTextSource } from "../shared/text-selection";
-import type { TextJobInput } from "../shared/text-selection";
+import type { TextAnalysisRange, TextJobInput } from "../shared/text-selection";
 import { TextFeishuExporter } from "./text-feishu-export";
 import { repairCandidateOpening, TaskProcessor } from "./task-processor";
 import { buildTopicContext } from "./topic-context";
@@ -978,6 +978,7 @@ function registerIpc(): void {
   ipcMain.handle("text:export-destinations", () => textFeishuExporter.destinations());
   ipcMain.handle("text:start", (_event, inputs: TextJobInput[]) => textWorkbench.start(inputs));
   ipcMain.handle("text:retry", (_event, jobId: string) => textWorkbench.retry(jobId));
+  ipcMain.handle("text:reslice", (_event, jobId: string, ranges: TextAnalysisRange[]) => textWorkbench.reslice(jobId, ranges));
   ipcMain.handle("text:dismiss", (_event, jobId: string) => textWorkbench.dismiss(jobId));
   ipcMain.handle("text:delete", async (_event, jobId: string) => {
     const job = textWorkbench.list().find(item => item.id === jobId);

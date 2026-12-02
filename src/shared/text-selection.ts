@@ -1,4 +1,5 @@
 export type TextRange = [start: number, end: number];
+export type TextAnalysisRange = { startMs: number; endMs: number };
 export type TextUnit = { id: string; startMs: number; endMs: number; text: string };
 export type TextPick = { id: string; ranges: TextRange[] };
 export type TextReview = { summary: string; issues: { from: number; to: number; why: string; suggestion: string }[] };
@@ -48,7 +49,10 @@ export type TextLearningSummary = {
   general: { teachers: number; replays: number; rules: string[] };
   teachers: Array<{ teacher: string; replays: number; rules: string[]; examples: TextLearningExample[] }>;
 };
-export type TextJobInput = { url: string; name?: string; teacher?: string; sessionTopic?: string };
+export type TextJobInput = {
+  url: string; name?: string; teacher?: string; sessionTopic?: string;
+  analysisRanges?: TextAnalysisRange[]; sourceJobId?: string;
+};
 export type TextJob = {
   id: string;
   /** Normalized address used to fetch and deduplicate sources. */
@@ -63,6 +67,8 @@ export type TextJob = {
   source?: TextSourceKind;
   transcriptCount?: number;
   transcriptSavedAt?: string;
+  analysisRanges?: TextAnalysisRange[];
+  sourceJobId?: string;
   sessionTopic?: string;
   teacher?: string;
   deliveries?: TextDelivery[];
@@ -148,4 +154,28 @@ export function clipTime(ms: number, end = false) {
   const parts = [Math.floor(seconds / 60) % 60, seconds % 60];
   if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
   return parts.map(value => String(value).padStart(2, '0')).join(':');
+}
+
+export function normalizeAnalysisRanges(ranges: TextAnalysisRange[]): TextAnalysisRange[] {
+  if (!Array.isArray(ranges) || !ranges.length) throw new Error('请至少填写一段时间范围');
+  const sorted = Array.from(ranges, (range, index) => {
+    if (!range || !Number.isFinite(range.startMs) || range.startMs < 0
+      || !Number.isFinite(range.endMs) || range.endMs <= range.startMs) {
+      throw new Error(`第 ${index + 1} 段时间范围无效，起点须为非负时间，终点须晚于起点`);
+    }
+    return { startMs: range.startMs, endMs: range.endMs };
+  }).sort((a, b) => a.startMs - b.startMs);
+
+  const merged: TextAnalysisRange[] = [];
+  for (const range of sorted) {
+    const previous = merged.at(-1);
+    if (previous && range.startMs <= previous.endMs) previous.endMs = Math.max(previous.endMs, range.endMs);
+    else merged.push(range);
+  }
+  return merged;
+}
+
+export function formatAnalysisRanges(ranges?: TextAnalysisRange[]): string {
+  return ranges?.length ? normalizeAnalysisRanges(ranges).map(({ startMs, endMs }) =>
+    `${clipTime(startMs)}–${clipTime(endMs, true)}`).join('、') : '';
 }

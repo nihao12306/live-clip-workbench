@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { qualityPrompt, screenTextCandidates, type QualityCandidate } from './text-quality-gate';
-import { editRanges, originalTextSource, readingOrder } from '../shared/text-selection';
-import type { TextClip, TextEdit, TextJob, TextJobInput, TextPick, TextRange, TextUnit, TextTopicVerdict, TopicFeedbackRef, TopicFeedbackStage } from '../shared/text-selection';
+import { editRanges, normalizeAnalysisRanges, originalTextSource, readingOrder } from '../shared/text-selection';
+import type { TextAnalysisRange, TextClip, TextEdit, TextJob, TextJobInput, TextPick, TextRange, TextUnit, TextTopicVerdict, TopicFeedbackRef, TopicFeedbackStage } from '../shared/text-selection';
 import type { DatabaseService } from './database';
 import type { DeepSeekModelAdapter } from './model-adapter';
 import type { TextSources } from './text-sources';
@@ -71,6 +71,21 @@ function groupSource(words: { startMs: number; endMs: number; text: string }[]):
   }
   flush();
   return units;
+}
+
+function overlapsRange(unit: TextUnit, range: TextAnalysisRange) {
+  return unit.endMs > range.startMs && unit.startMs < range.endMs;
+}
+
+function scanWindows(units: TextUnit[], scoped: boolean) {
+  const size = 30 * 60000;
+  const overlap = 90000;
+  const start = scoped ? units[0].startMs : 0;
+  const duration = units.at(-1)!.endMs - start;
+  if (!scoped && duration <= 45 * 60000) return [units];
+  return Array.from({ length: Math.max(1, Math.ceil(duration / size)) }, (_, i) =>
+    units.filter(unit => unit.endMs >= start + i * size - overlap && unit.startMs < start + (i + 1) * size + overlap))
+    .filter(window => window.length);
 }
 
 function candidateUnits(units: TextUnit[], candidate: Pick<Candidate, 'startId' | 'endId' | 'unitIds'>) {
@@ -193,13 +208,15 @@ export class TextWorkbench {
     this.savePending();
   }
 
-  start(inputs: TextJobInput[], subtitleFile?: string): TextJob[] {
+  start(inputs: TextJobInput[], subtitleFile?: string, cachedSource?: SourceCache): TextJob[] {
     if (!Array.isArray(inputs) || inputs.length < 1 || inputs.length > 3) throw new Error('每次可提交 1 到 3 条回放链接');
     if (inputs.length + this.active.size > 3) throw new Error(`最多同时处理 3 场，目前还可提交 ${3 - this.active.size} 场`);
     if (subtitleFile && inputs.length !== 1) throw new Error('每个字幕文件只对应一场直播');
     const sources = inputs.map(input => {
       const originalUrl = input.url.trim();
-      return { ...this.source.identify(originalUrl), originalUrl, name: this.cleanName(input.name), teacher: this.cleanTeacher(input.teacher), sessionTopic: this.cleanSessionTopic(input.sessionTopic) };
+      return { ...this.source.identify(originalUrl), originalUrl, name: this.cleanName(input.name), teacher: this.cleanTeacher(input.teacher),
+        sessionTopic: this.cleanSessionTopic(input.sessionTopic), sourceJobId: input.sourceJobId,
+        analysisRanges: input.analysisRanges === undefined ? undefined : normalizeAnalysisRanges(input.analysisRanges) };
     });
     const activeUrls = new Set([...this.current.values()].filter(job => this.active.has(job.id)).map(job => job.url));
     for (const source of sources) {
@@ -208,14 +225,16 @@ export class TextWorkbench {
     }
     return sources.map(source => {
       for (const previous of this.current.values()) {
-        if (previous.status === 'failed' && previous.url === source.url) this.dismiss(previous.id);
+        if (previous.status === 'failed' && previous.url === source.url
+          && JSON.stringify(previous.analysisRanges) === JSON.stringify(source.analysisRanges)) this.dismiss(previous.id);
       }
       return this.launch({ id: randomUUID(), url: source.url, originalUrl: source.originalUrl, name: source.name,
-        source: source.kind, teacher: source.teacher, sessionTopic: source.sessionTopic, createdAt: new Date().toISOString(), status: 'running', message: '', clips: [] }, subtitleFile);
+        source: source.kind, teacher: source.teacher, sessionTopic: source.sessionTopic, analysisRanges: source.analysisRanges,
+        sourceJobId: source.sourceJobId, createdAt: new Date().toISOString(), status: 'running', message: '', clips: [] }, subtitleFile, cachedSource);
     });
   }
 
-  private launch(job: TextJob, subtitleFile?: string) {
+  private launch(job: TextJob, subtitleFile?: string, cachedSource?: SourceCache) {
     job.status = 'running';
     job.clips = [];
     job.qualityAudit = undefined;
@@ -227,6 +246,11 @@ export class TextWorkbench {
       job.transcriptCount = undefined;
       job.transcriptSavedAt = undefined;
       this.subtitleFiles.set(job.id, subtitleFile);
+    } else if (cachedSource) {
+      this.database.setSetting(`text-source:${job.id}`, cachedSource.units);
+      this.currentTranscripts.set(job.id, cachedSource.units);
+      job.transcriptCount = cachedSource.units.length;
+      job.transcriptSavedAt = cachedSource.savedAt;
     }
     this.persist(job);
     this.savePending();
@@ -309,9 +333,40 @@ export class TextWorkbench {
   retry(jobId: string, subtitleFile?: string) {
     const job = this.find(jobId);
     if (job.status === 'running') throw new Error('请先等待这场直播处理完成');
-    if (job.status === 'ready') return this.start([{ url: originalTextSource(job), name: job.name, teacher: job.teacher, sessionTopic: job.sessionTopic }], subtitleFile)[0];
+    if (job.status === 'ready') {
+      const units = !subtitleFile && job.analysisRanges?.length ? this.cachedTranscript(job.id) : undefined;
+      const cachedSource = units && { units, savedAt: job.transcriptSavedAt ?? new Date().toISOString() };
+      return this.start([{ url: originalTextSource(job), name: job.name, teacher: job.teacher, sessionTopic: job.sessionTopic,
+        analysisRanges: job.analysisRanges, sourceJobId: job.sourceJobId }], subtitleFile, cachedSource)[0];
+    }
     if (this.active.size >= 3) throw new Error('最多同时处理 3 场，请等一场完成后重试');
+    if (this.isUrlRunning(job.url)) throw new Error('同一个链接正在处理，请等待完成后重试');
     return this.launch(job, subtitleFile);
+  }
+
+  private isUrlRunning(url: string) {
+    return [...this.current.values()].some(item => item.url === url && this.active.has(item.id));
+  }
+
+  private assertCanReslice(job: TextJob) {
+    if (job.status === 'running') throw new Error('请先等待这场直播处理完成');
+    if (this.active.size >= 3) throw new Error('最多同时处理 3 场，请等一场完成后再重切');
+    if (this.isUrlRunning(job.url)) throw new Error('同一个链接正在处理，请等待完成后再重切');
+  }
+
+  async reslice(jobId: string, ranges: TextAnalysisRange[]): Promise<TextJob> {
+    this.assertCanReslice(this.find(jobId));
+    const analysisRanges = normalizeAnalysisRanges(ranges);
+    const units = await this.transcript(jobId);
+    const job = this.find(jobId);
+    this.assertCanReslice(job);
+    if (!units.some(unit => analysisRanges.some(range => overlapsRange(unit, range)))) {
+      throw new Error('选定时间范围内没有原话，请调整起止时间');
+    }
+    return this.launch({ id: randomUUID(), url: job.url, originalUrl: job.originalUrl, name: job.name, source: job.source,
+      teacher: job.teacher, sessionTopic: job.sessionTopic, analysisRanges, sourceJobId: job.id,
+      createdAt: new Date().toISOString(), status: 'running', message: '', clips: [] }, undefined,
+    { units, savedAt: job.transcriptSavedAt ?? new Date().toISOString() });
   }
 
   private find(jobId: string): TextJob {
@@ -355,9 +410,13 @@ export class TextWorkbench {
     return cache.units;
   }
 
+  private cachedTranscript(jobId: string) {
+    return this.currentTranscripts.get(jobId) ?? this.database.getSetting<TextUnit[] | undefined>(`text-source:${jobId}`, undefined);
+  }
+
   async transcript(jobId: string): Promise<TextUnit[]> {
     const job = this.find(jobId);
-    const cached = this.currentTranscripts.get(jobId) ?? this.database.getSetting<TextUnit[] | undefined>(`text-source:${jobId}`, undefined);
+    const cached = this.cachedTranscript(jobId);
     if (cached) return cached;
     if (job.status === 'running') throw new Error('逐字稿正在获取，请稍等');
     const pending = this.pendingTranscripts.get(jobId);
@@ -372,12 +431,11 @@ export class TextWorkbench {
 
   async supplement(jobId: string, startMs: number, endMs: number): Promise<TextClip> {
     const job = this.find(jobId);
-    if (job.clips.length >= MAX_TEXT_CANDIDATES) throw new Error('每场最多6条文字候选，当前已达上限；可重新生成以重新择优');
     if (job.status === 'running') throw new Error('请等待这场直播处理完成');
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs || endMs - startMs > 30 * 60000) {
       throw new Error('请选择有效的起止时间，单次补选不超过 30 分钟');
     }
-    const units = (await this.transcript(jobId)).filter(unit => unit.endMs > startMs && unit.startMs < endMs);
+    const units = (await this.transcript(jobId)).filter(unit => overlapsRange(unit, { startMs, endMs }));
     if (!units.length) throw new Error('该范围内没有原话');
     const response = await this.model.textSelection(`${scanPrompt}\n只在给定时间范围内选最好的一个完整话题。可以返回空数组。`, units, 'analysis');
     const [candidate] = z.object({ candidates: z.array(candidateSchema).max(1) }).parse(response).candidates;
@@ -420,8 +478,7 @@ export class TextWorkbench {
   learningSummary() { return buildTextLearning(this.list(), undefined, '', this.retainedLearning()).summary; }
 
   private async run(job: TextJob) {
-    let units = this.currentTranscripts.get(job.id)
-      ?? this.database.getSetting<TextUnit[] | undefined>(`text-source:${job.id}`, undefined);
+    let units = this.cachedTranscript(job.id);
     if (!units) {
       try {
         units = await this.loadUnits(job, this.subtitleFiles.get(job.id));
@@ -434,6 +491,16 @@ export class TextWorkbench {
       }
     }
     job.transcriptCount = units.length;
+    const scope = job.analysisRanges?.length ? job.analysisRanges : undefined;
+    const assignedIds = new Set<string>();
+    const rangeUnitGroups = scope ? scope.map(range => units.filter(unit => {
+      if (assignedIds.has(unit.id) || !overlapsRange(unit, range)) return false;
+      // A cue overlapping multiple ranges belongs to the earliest range only.
+      assignedIds.add(unit.id);
+      return true;
+    })).filter(group => group.length) : [units];
+    const scopedUnits = scope ? units.filter(unit => assignedIds.has(unit.id)) : units;
+    if (!scopedUnits.length) throw new Error('选定时间范围内没有原话，请调整起止时间');
     let feedback: TopicFeedbackRef[] = [];
     let rejectedSpans: RejectedTopicSpan[] = [];
     const selectionLearning = buildSelectionLearning(this.stored(), job, job.sessionTopic ?? '', this.database.listAccounts?.() ?? [], (refs, spans) => {
@@ -448,13 +515,13 @@ export class TextWorkbench {
       }
       return result;
     };
-    const qualified = await this.chooseCandidates(job, units, selectionLearning, rejectedSpans, select);
+    const qualified = await this.chooseCandidates(job, scopedUnits, rangeUnitGroups, selectionLearning, rejectedSpans, select);
     if (qualified.length > MAX_TEXT_CANDIDATES || qualified.length && (feedback.length || job.sessionTopic)) {
       job.message = '正在从合格话题中择优，最多生成6条文字初稿';
       this.persist(job);
     }
     const rankingContext = { teacher: job.teacher, model: await this.model.getSelectionIdentity?.(),
-      selectionLearning, sessionTopic: job.sessionTopic };
+      selectionLearning, sessionTopic: job.sessionTopic, analysisRanges: scope };
     const candidates = (await chooseTopSix(qualified, (prompt, input) => select('final', prompt, input), {
       get: hash => this.database.getSetting('text-top-six:' + hash, undefined),
       set: (hash, value) => this.database.setSetting('text-top-six:' + hash, value),
@@ -467,7 +534,7 @@ export class TextWorkbench {
       job.message = `正在生成文字初稿 · ${i + 1}/${candidates.length}`;
       this.persist(job);
       try {
-        job.clips.push(await this.selectClip(candidate, candidateUnits(units, candidate), job));
+        job.clips.push(await this.selectClip(candidate, candidateUnits(scopedUnits, candidate), job));
       } catch (error) {
         failures.push(`${candidate.name}（${error instanceof Error ? error.message : String(error)}）`);
       }
@@ -480,24 +547,31 @@ export class TextWorkbench {
     if (job.status === 'failed') this.savePending();
   }
 
-  private async chooseCandidates(job: TextJob, units: TextUnit[], selectionLearning: ReturnType<typeof buildSelectionLearning>,
+  private async chooseCandidates(job: TextJob, units: TextUnit[], rangeUnitGroups: TextUnit[][],
+    selectionLearning: ReturnType<typeof buildSelectionLearning>,
     rejectedSpans: RejectedTopicSpan[],
     select: (stage: TopicFeedbackStage, prompt: string, input: unknown, effort?: 'low' | 'high') => Promise<unknown>): Promise<Candidate[]> {
     const modelIdentity = await this.model.getSelectionIdentity?.() ?? { model: 'test-model', baseUrl: '' };
-    const fingerprint = createHash('sha256').update(JSON.stringify({ policy: 'audience-value-v5', scanPrompt, qualityPrompt, sessionTopic: job.sessionTopic, crossSpanScanInstruction, crossSpanAssemblyPrompt,
+    const scoped = Boolean(job.analysisRanges?.length);
+    const groupById = new Map<string, number>();
+    if (scoped) rangeUnitGroups.forEach((group, index) => group.forEach(unit => groupById.set(unit.id, index)));
+    const withinScope = (candidate: Candidate) => {
+      if (!scoped) return true;
+      const group = groupById.get(candidate.startId);
+      return group !== undefined && groupById.has(candidate.endId) && (candidate.crossSpan
+        ? Boolean(candidate.unitIds?.every(id => groupById.has(id))) : group === groupById.get(candidate.endId));
+    };
+    const fingerprint = createHash('sha256').update(JSON.stringify({ policy: 'audience-value-v5', scanPrompt, qualityPrompt, sessionTopic: job.sessionTopic,
+      analysisRanges: scoped ? job.analysisRanges : undefined, crossSpanScanInstruction, crossSpanAssemblyPrompt,
       units, source: sourceCacheKey(job.url), teacher: job.teacher?.trim().normalize() ?? '', selectionLearning, rejectedSpans, modelIdentity, thinking: 'scan-low-review-high' })).digest('hex');
     const checkpointKey = 'text-selection-cache:' + fingerprint;
     const checkpoint = this.database.getSetting<{ fingerprint: string; candidates: Candidate[]; audit: NonNullable<TextJob['qualityAudit']> } | undefined>(checkpointKey, undefined);
-    if (checkpoint?.fingerprint === fingerprint) {
+    if (checkpoint?.fingerprint === fingerprint && checkpoint.candidates.every(withinScope)) {
       job.qualityAudit = { ...checkpoint.audit, reused: true };
       return checkpoint.candidates;
     }
     job.failureStage = '筛选话题';
-    const size = 30 * 60000;
-    const overlap = 90000;
-    const duration = units.at(-1)!.endMs;
-    const windows = duration <= 45 * 60000 ? [units] : Array.from({ length: Math.ceil(duration / size) }, (_, i) =>
-      units.filter(unit => unit.endMs >= i * size - overlap && unit.startMs < (i + 1) * size + overlap)).filter(window => window.length);
+    const windows = rangeUnitGroups.flatMap(group => scanWindows(group, scoped));
     const shortlist: Candidate[] = [];
     type CrossSpanRequest = z.infer<typeof crossSpanRequestSchema>;
     const requests: CrossSpanRequest[] = [];
@@ -583,7 +657,7 @@ export class TextWorkbench {
 
     const unitsById = new Map(units.map(unit => [unit.id, unit]));
     const blocked: NonNullable<TextJob['qualityAudit']>['decisions'] = [];
-    const eligible = shortlist.filter(candidate => {
+    const eligible = shortlist.filter(withinScope).filter(candidate => {
       const rejected = rejectedSpans.find(span => span.startMs === unitsById.get(candidate.startId)?.startMs
         && span.endMs === unitsById.get(candidate.endId)?.endMs
         && (!span.unitIds || span.unitIds.join(',') === candidateUnits(units, candidate).map(unit => unit.id).join(',')));
@@ -596,7 +670,7 @@ export class TextWorkbench {
       (prompt, input) => select('review', prompt, input),
       message => { job.message = message; this.persist(job); }, {
         get: hash => this.database.getSetting(`text-quality-batch:${fingerprint}:${hash}`, undefined)
-          ?? this.database.getSetting(`text-quality-batch:${job.id}:${hash}`, undefined),
+          ?? (scoped ? undefined : this.database.getSetting(`text-quality-batch:${job.id}:${hash}`, undefined)),
         set: (hash, value) => this.database.setSetting(`text-quality-batch:${fingerprint}:${hash}`, value),
       }, selectionLearning, negativeExamples);
     job.qualityAudit = { proposed: shortlist.length, approved: screened.candidates.length,

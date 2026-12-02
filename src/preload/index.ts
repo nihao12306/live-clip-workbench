@@ -11,6 +11,7 @@ const api: WorkbenchApi = {
   getTextExportDestinations: () => ipcRenderer.invoke('text:export-destinations'),
   startTextJobs: inputs => ipcRenderer.invoke('text:start', inputs),
   retryTextJob: jobId => ipcRenderer.invoke('text:retry', jobId),
+  resliceTextJob: (jobId, ranges) => ipcRenderer.invoke('text:reslice', jobId, ranges),
   dismissTextJob: jobId => ipcRenderer.invoke('text:dismiss', jobId),
   deleteTextJob: jobId => ipcRenderer.invoke('text:delete', jobId),
   renameTextJob: (jobId, name, teacher) => ipcRenderer.invoke('text:rename', jobId, name, teacher),

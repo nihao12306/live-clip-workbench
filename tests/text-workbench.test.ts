@@ -212,6 +212,7 @@ it('23个通过候选只为最终择优的6个生成文字稿', async () => {
   const source = { identify: identifyTextSource, readTranscript: vi.fn(async () => ({ parts, cues: true })) };
   const generated: string[] = [];
   const model = { textSelection: vi.fn(async (prompt: string, input: any, operation: string, effort?: string) => {
+    if (Array.isArray(input)) return { candidates: [candidates[0]] };
     if (prompt.startsWith('你是直播短视频选题编辑')) return { candidates };
     if (prompt.startsWith('你负责最终文字选稿')) {
       expect(generated).toHaveLength(0);
@@ -226,5 +227,9 @@ it('23个通过候选只为最终择优的6个生成文字稿', async () => {
   await vi.waitFor(() => expect(app.list()[0].status).toBe('ready'));
   expect(generated).toEqual(['话题23', '话题21', '话题14', '话题7', '话题5', '话题2']);
   expect(app.list()[0].clips).toHaveLength(6);
-  await expect(app.supplement(job.id, 0, 2000)).rejects.toThrow('最多6条');
+  await expect(app.supplement(job.id, 0, 31 * 60000)).rejects.toThrow('单次补选不超过 30 分钟');
+  const seventh = await app.supplement(job.id, 0, 2000);
+  const eighth = await app.supplement(job.id, 0, 2000);
+  expect(app.list()[0].clips.slice(6)).toEqual([seventh, eighth]);
+  expect(seventh.id).not.toBe(eighth.id);
 });
