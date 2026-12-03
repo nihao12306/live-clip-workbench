@@ -25,6 +25,8 @@ import { safeJsonParse } from "../shared/utils";
 import { candidatePolicyTexts, findPolicyMatches } from "./content-policy";
 import {
   assessSelectionPrinciples,
+  HU_TEACHER_SELECTION_PRINCIPLES,
+  isHuTeacherSelectionAccount,
   isZengTeacherSelectionAccount,
   ZENG_TEACHER_SELECTION_PRINCIPLES,
   ZENG_TEACHER_VERIFIED_SAMPLE_CONTEXT,
@@ -267,6 +269,10 @@ export class DatabaseService {
       name: input.name,
       selectionPrinciples: input.selectionPrinciples ?? existing?.selectionPrinciples ?? "",
     });
+    const isHuTeacher = isHuTeacherSelectionAccount({
+      name: input.name,
+      selectionPrinciples: input.selectionPrinciples ?? existing?.selectionPrinciples ?? "",
+    });
     const sampleProfiles = input.sampleProfiles ?? existing?.sampleProfiles ?? [];
     const sampleSignals = sampleProfiles
       .filter((item) => item.views || item.completionRate)
@@ -288,11 +294,15 @@ export class DatabaseService {
       sampleProfiles,
       sampleTranscript: input.sampleTranscript ?? existing?.sampleTranscript ?? "",
       sampleLearning: input.sampleLearning ?? existing?.sampleLearning,
-      selectionPrinciples: isZengTeacher
+      selectionPrinciples: isHuTeacher
         ? input.selectionPrinciples?.trim()
           || existing?.selectionPrinciples?.trim()
-          || ZENG_TEACHER_SELECTION_PRINCIPLES
-        : input.selectionPrinciples ?? existing?.selectionPrinciples ?? "",
+          || HU_TEACHER_SELECTION_PRINCIPLES
+        : isZengTeacher
+          ? input.selectionPrinciples?.trim()
+            || existing?.selectionPrinciples?.trim()
+            || ZENG_TEACHER_SELECTION_PRINCIPLES
+          : input.selectionPrinciples ?? existing?.selectionPrinciples ?? "",
       fillerWords: input.fillerWords ?? existing?.fillerWords ?? [],
       platformSafeAreas: input.platformSafeAreas ?? existing?.platformSafeAreas ?? DEFAULT_PLATFORM_SAFE_AREAS,
       subtitleTemplate: input.subtitleTemplate ?? existing?.subtitleTemplate ?? DEFAULT_SUBTITLE_TEMPLATE,

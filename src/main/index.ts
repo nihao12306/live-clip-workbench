@@ -1013,7 +1013,7 @@ function registerIpc(): void {
   const syncTextDelivery = async (jobId: string, clipId: string) => {
     const { job, clip } = textWorkbench.get(jobId, clipId);
     const delivery = job.deliveries?.find(item => item.clipId === clipId);
-    if (!delivery) return;
+    if (!delivery || delivery.formatVersion === 3) return;
     try {
       const synced = structuredClone(clip);
       await textFeishuExporter.sync(job, synced, delivery);

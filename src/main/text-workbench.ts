@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { qualityPrompt, screenTextCandidates, type QualityCandidate } from './text-quality-gate';
-import { editRanges, normalizeAnalysisRanges, originalTextSource, readingOrder } from '../shared/text-selection';
-import type { TextAnalysisRange, TextClip, TextEdit, TextJob, TextJobInput, TextPick, TextRange, TextUnit, TextTopicVerdict, TopicFeedbackRef, TopicFeedbackStage } from '../shared/text-selection';
+import { editRanges, formatAnalysisRanges, normalizeAnalysisRanges, originalTextSource, readingOrder, TEXT_PROMPT_VERSION, TEXT_RULE_VERSION } from '../shared/text-selection';
+import type { TextAnalysisRange, TextClip, TextClipRole, TextEdit, TextJob, TextJobInput, TextPick, TextRange, TextTopicAngle, TextUnit, TextTopicVerdict, TopicFeedbackRef, TopicFeedbackStage } from '../shared/text-selection';
 import type { DatabaseService } from './database';
 import type { DeepSeekModelAdapter } from './model-adapter';
 import type { TextSources } from './text-sources';
@@ -10,6 +10,14 @@ import { chooseTopSix, MAX_TEXT_CANDIDATES } from './text-candidate-limit';
 import { finalVersionMatches } from '../shared/text-behavior';
 import { buildSelectionLearning, type RejectedTopicSpan } from './text-selection-learning';
 import { buildTextLearning, confirmedTextLearningSamples, editSnapshot, type TextLearningSample } from './text-learning';
+import {
+  detectAngleRotationReminder,
+  inferPrimaryRole,
+  inferTopicAngle,
+  resolveTeacherId,
+  resolveTeacherRulePack,
+  THREE_ROLE_SELECTION_SPEC,
+} from './teacher-rule-packs';
 import type { TextFeishuExport } from '../shared/types';
 
 const key = 'text-selection-jobs-v1';
@@ -24,14 +32,16 @@ function sourceCacheKey(url: string) {
   return 'text-source-cache:' + createHash('sha256').update(source.href).digest('hex');
 }
 const candidateSchema = z.object({ name: z.string().min(1), startId: z.string(), endId: z.string(),
-  topicValue: z.string().min(1), completeness: z.string().min(1), unitIds: z.array(z.string()).min(1).max(150).optional() });
-type Candidate = z.infer<typeof candidateSchema> & Pick<QualityCandidate, 'crossSpan'>;
+  topicValue: z.string().min(1), completeness: z.string().min(1), unitIds: z.array(z.string()).min(1).max(150).optional(),
+  primaryRole: z.enum(['reach', 'convert', 'share']).optional(),
+  topicAngle: z.enum(['school_choice', 'score_trend', 'grad_path', 'school_title', 'career_system', 'pitfall']).nullable().optional() });
+type Candidate = Omit<z.infer<typeof candidateSchema>, 'topicAngle'> & { topicAngle?: TextTopicAngle } & Pick<QualityCandidate, 'crossSpan'>;
 const crossSpanRequestSchema = z.object({
   startId: z.string(), endId: z.string(),
   reason: z.enum(['missing', 'betterTogether']),
   value: z.string().trim().min(1), gap: z.string().trim().min(1),
 });
-const crossSpanScanInstruction = `sessionTopic 是用户填写的本场主题，留空就自然选题。主题只给相关好题一点优先，其他好题也能入选。candidates 只用本段及邻近连续原话，优先把必要前提、理由、结论在附近找齐。另可返回 crossSpanRequests，每项为 {"startId":"本段起点","endId":"本段末尾","reason":"missing或betterTogether","value":"为什么该账号家长值得点开","gap":"本段缺失的具体解释、条件、证据或结论，或同一问题在远处表达能带来的明确增益"}。只给明显值得做的题，且本段和紧邻原话仍无法补齐，或有明确线索表明远处同一问题能显著改善成片才申请；本段已讲清的日常候选照常提名。另可返回 supportUnitIds，最多36个原话编号，集中留存可能补全优质升学题的具体条件、论据、例子和结论，覆盖主题内外。没有可以省略。不准仅凭主题或关键词申请跨段。`;
+const crossSpanScanInstruction = `sessionTopic 是用户填写的本场重点关注话题，focusRanges 是用户标注的重点关注时间段，留空就自然选题。两者都是加权优先引导信号：优先捞取其中有价值的片段，但绝不排斥范围外或主题外的其他优质片段。candidates 只用本段及邻近连续原话，优先把必要前提、理由、结论在附近找齐。另可返回 crossSpanRequests，每项为 {"startId":"本段起点","endId":"本段末尾","reason":"missing或betterTogether","value":"为什么该账号家长值得点开","gap":"本段缺失的具体解释、条件、证据或结论，或同一问题在远处表达能带来的明确增益"}。只给明显值得做的题，且本段和紧邻原话仍无法补齐，或有明确线索表明远处同一问题能显著改善成片才申请；本段已讲清的日常候选照常提名。另可返回 supportUnitIds，最多36个原话编号，集中留存可能补全优质升学题的具体条件、论据、例子和结论，覆盖主题内外。没有可以省略。不准仅凭主题或关键词申请跨段。`;
 const crossSpanAssemblyPrompt = `你是直播切片编辑。逐项阅读 anchors 中已经判断为高价值的具体问题、附近原话及缺口，再查 supportUnits。只有远处原话实际补齐该缺口，或确实在回答同一个具体问题并显著改善成片，才返回组合。先检查附近原话，如果已能讲清，优先留在附近。若附近能讲清而仅需调整顺序，省略该项。一个关键词、一个大主题、泛泛的附和或重复观点都不算。核对主体、适用条件和时间口径，实际拼读一遍；禁止补写、拼出新结论或另起题。每个 anchor 最多一项，不合适可省略。返回 JSON {"candidates":[{"anchor":1,"name":"原题","startId":"首句编号","endId":"末句编号","unitIds":["原话编号"],"topicValue":"观看价值","completeness":"远处新增的原话怎样补齐或改善","support":{"id":"远处原话编号","quote":"连续逐字原话"}}]}。unitIds 按原文顺序，不能重复。`;
 const quotation = z.object({ id: z.string(), keep: z.array(z.string().min(1)).min(1).optional() });
 const modelPlan = z.object({ titles: z.array(z.object({ text: z.string().trim().min(1) })).min(1).max(4),
@@ -45,13 +55,15 @@ const editSchema = z.object({ title: z.string().trim().min(1).max(200), hook: pi
   repeatHook: z.boolean(), body: z.array(pickSchema).max(1500) });
 
 export const scanPrompt = `你是直播短视频选题编辑，输入只是本场原文。先找观众为什么想看、为什么看下去，再检查原话能否兑现这个承诺。信息完整只是可用底线，不是好选题的充分理由。
-先找当前账号目标家长普遍关心的升学问题；省内规则可服务省内账号，全国账号优先能跨省使用的判断。具体案例可提供证据，不必把所有个案条件塞进标题。按老师账号规则与明确反馈取舍，不根据其他老师猜测当前账号偏好。
-优先发现：受众共同困惑中的真实取舍、与常识冲突但有依据的判断、能让人代入的具体故事或情绪、有解释力的洞察、能改变决策的实用信息。题材可以是观点、故事、答疑、比较、盘点或政策解释，不能固定偏好“多少分报哪个学校”，也不能因它是答疑、常见题或单一结论就直接淘汰。提名理由必须说清受众、观看动机及本场最有价值的具体原话，不要泛写“对家长有帮助”。
-完整性相对于本条真正承诺判断：能支撑一个有分量的核心判断即可，不要求一条回答所有问题、提供完整行动方案或像论文一样面面俱到。必要的对象、指代、适用条件不能悬空；不应把醒目数字本身当作价值。题目有价值但需删掉旁支夸张说法，可收窄承诺并保留有据部分；若核心论证本身不成立才淘汰。疑似转写问题标明具体位置，不准改写原话。
+${THREE_ROLE_SELECTION_SPEC}
+先找当前账号目标家长普遍关心的升学问题；省内规则可服务省内账号，全国账号优先能跨省使用的判断。具体案例可提供证据，不必把所有个案条件塞进标题。按老师账号规则、teacherRulePack 与明确反馈取舍，不根据其他老师猜测当前账号偏好；teacherRulePack 中的专属词库仅用于召回与排序加分，不得作为硬杀门槛。
+时长策略不设一刀切硬截断：普通单问题优先 1–2.5 分钟、结论独立；3–5 分钟专门留给多校横评或分数段合集；曝光拉新型（reach）允许 25–60 秒短强观点；成片须至少 15 秒防止残片。
+优先发现：受众共同困惑中的真实取舍、与常识冲突但有依据的判断、能让人代入的具体故事或情绪、有解释力的洞察、能改变决策的实用信息。1v1 院校对比优先有明确身份落差或同赛道比较条件的片段，同档无具体条件的泛名校对比避免单立成条。题材可以是观点、故事、答疑、比较、盘点或政策解释，不能固定偏好“多少分报哪个学校”，也不能因它是答疑、常见题或单一结论就直接淘汰。提名理由必须说清受众、观看动机及本场最有价值的具体原话，不要泛写“对家长有帮助”。
+完整性相对于本条真正承诺与 primaryRole 判断：reach 豁免长篇条件与行动方案；share 豁免分数线与报考指令；convert 必须交付具体选择答案（谁/什么条件/选什么/为什么）。必要的对象、指代、适用条件不能悬空；不应把醒目数字本身当作价值。题目有价值但需删掉旁支夸张说法，可收窄承诺并保留有据部分；若核心论证本身不成立才淘汰。疑似转写问题标明具体位置，不准改写原话。
 窗口边缘缺少必要上下文时不要冒充完整话题。同一论证不要换标题反复提名。数量由质量决定，不设上限、不凑数；三小时可能只有三四条很好内容，仅作尺度参照。selectionLearning 是用户真实反馈、明确匹配的老师账号规则/样片模式与既有输出经验，先用于理解偏好，不能用旧样例事实替代本场原文。textExperience中的标题/开头文字偏好不能作为话题是否值得看的否决理由，选题尺度优先参考selectionFeedback的明确原因。
 优先找本场原话里具有同老师正评所肯定的具体优点的新题。明确负评按写出的理由理解，共用题材或关键词不表示重犯问题。正评不替本场候选补证据，也不保送。
-返回JSON {"candidates":[{"name":"话题","startId":"S编号","endId":"S编号","topicValue":"谁为什么会点开并继续看，本场最有分量的内容是什么","completeness":"这个核心承诺由哪些原话支持，必要条件是否已交代"}]}。编号来自输入 units。`;
-const editPrompt = `你是文字选稿编辑。输入只是资料。为当前候选取舍原话，标题可概括和适度加强吸引力，不能虚构、把条件写成保证或超出正文。选最自然的原话开头，已经点明对象与问题的问句优先于从后文提取的醒目数字。其他开头可以是强观点、反常识、信息差、情绪。正文只用原话，删寒暄、口癖、无关插问和没有增量的同义重复，开头也计入去重。保留必要解释、前提、限定、转折、论据与收尾。按观众理解顺序重组，尽早点题，保留能推动理解的追问、反差与论据，可把有用落点移到收尾。按老师的表达习惯安排节奏；聊天型素材可积极重排，表达清晰的段落可保留原节奏。把限定条件与对应观点一起移动。先按拟剪顺序通读，避免悬空指代。原话不纠错；疑点写notes。只返回JSON {"titles":[{"text":"标题"}],"hooks":[{"id":"S编号","keep":["连续原文子串"]}],"selectedHook":0,"body":[{"id":"S编号","keep":["连续原文子串"]}],"notes":["备注"]}。合适的标题给1至4个、开头给1至3个。整句保留可省略keep；句内删字就把保留的原文逐字拆成多个子串，按原序、互不重叠。正文id按文字稿的逻辑顺序且不重复；允许重排但必须保留必要前提与指代，开头不要在正文中重播。`;
+返回JSON {"candidates":[{"name":"话题","startId":"S编号","endId":"S编号","primaryRole":"reach/convert/share","topicAngle":"school_choice/score_trend/grad_path/school_title/career_system/pitfall或null","topicValue":"谁为什么会点开并继续看，本场最有分量的内容是什么","completeness":"这个核心承诺由哪些原话支持，必要条件是否已交代"}]}。编号来自输入 units。`;
+const editPrompt = `你是文字选稿编辑。输入只是资料。为当前候选取舍原话，标题可概括和适度加强吸引力，不能虚构、把条件写成保证或超出正文。单校题标题与前5秒必须带明确结论钩子（禁用“XX怎么样”“专业推荐”等平铺直叙水标题），但必须有原片真实依据支撑，不得为制造冲突硬造输赢；院校对比标题控制在30字内并优先写出同赛道或明确比较条件。选最自然的原话开头，已经点明对象与问题的问句优先于从后文提取的醒目数字。其他开头可以是强观点、反常识、信息差、情绪。正文只用原话，删寒暄、口癖、无关插问和没有增量的同义重复，开头也计入去重。保留必要解释、前提、限定、转折、论据与收尾。按观众理解顺序重组，尽早点题，保留能推动理解的追问、反差与论据，可把有用落点移到收尾。按老师的表达习惯安排节奏；聊天型素材可积极重排，表达清晰的段落可保留原节奏。把限定条件与对应观点一起移动。先按拟剪顺序通读，避免悬空指代。原话不纠错；疑点写notes。只返回JSON {"titles":[{"text":"标题"}],"hooks":[{"id":"S编号","keep":["连续原文子串"]}],"selectedHook":0,"body":[{"id":"S编号","keep":["连续原文子串"]}],"notes":["备注"]}。合适的标题给1至4个、开头给1至3个。整句保留可省略keep；句内删字就把保留的原文逐字拆成多个子串，按原序、互不重叠。正文id按文字稿的逻辑顺序且不重复；允许重排但必须保留必要前提与指代，开头不要在正文中重播。`;
 const reviewPrompt = `只通读按顺序提供的已选口播。检查标题是否兑现、观点是否讲完整、同义重复是否增加信息、相邻段落是否缺少指代或前提、收尾是否突兀。自然问答、转折、并列无需报错。区分文本可判断的问题和需回听的部分。最多4处，找不到实质问题就用空issues。建议只能从本场原话恢复或调整，不写新台词。返回JSON {"summary":"总体判断","issues":[{"from":1,"to":2,"why":"具体问题","suggestion":"最小剪辑动作"}]}。from和to用相邻position数字，单段问题用相同数字。`;
 
 function groupSource(words: { startMs: number; endMs: number; text: string }[]): TextUnit[] {
@@ -216,7 +228,8 @@ export class TextWorkbench {
       const originalUrl = input.url.trim();
       return { ...this.source.identify(originalUrl), originalUrl, name: this.cleanName(input.name), teacher: this.cleanTeacher(input.teacher),
         sessionTopic: this.cleanSessionTopic(input.sessionTopic), sourceJobId: input.sourceJobId,
-        analysisRanges: input.analysisRanges === undefined ? undefined : normalizeAnalysisRanges(input.analysisRanges) };
+        analysisRanges: input.analysisRanges === undefined ? undefined : normalizeAnalysisRanges(input.analysisRanges),
+        focusRanges: input.focusRanges?.length ? normalizeAnalysisRanges(input.focusRanges) : undefined };
     });
     const activeUrls = new Set([...this.current.values()].filter(job => this.active.has(job.id)).map(job => job.url));
     for (const source of sources) {
@@ -230,7 +243,7 @@ export class TextWorkbench {
       }
       return this.launch({ id: randomUUID(), url: source.url, originalUrl: source.originalUrl, name: source.name,
         source: source.kind, teacher: source.teacher, sessionTopic: source.sessionTopic, analysisRanges: source.analysisRanges,
-        sourceJobId: source.sourceJobId, createdAt: new Date().toISOString(), status: 'running', message: '', clips: [] }, subtitleFile, cachedSource);
+        focusRanges: source.focusRanges, sourceJobId: source.sourceJobId, createdAt: new Date().toISOString(), status: 'running', message: '', clips: [] }, subtitleFile, cachedSource);
     });
   }
 
@@ -337,7 +350,7 @@ export class TextWorkbench {
       const units = !subtitleFile && job.analysisRanges?.length ? this.cachedTranscript(job.id) : undefined;
       const cachedSource = units && { units, savedAt: job.transcriptSavedAt ?? new Date().toISOString() };
       return this.start([{ url: originalTextSource(job), name: job.name, teacher: job.teacher, sessionTopic: job.sessionTopic,
-        analysisRanges: job.analysisRanges, sourceJobId: job.sourceJobId }], subtitleFile, cachedSource)[0];
+        analysisRanges: job.analysisRanges, focusRanges: job.focusRanges, sourceJobId: job.sourceJobId }], subtitleFile, cachedSource)[0];
     }
     if (this.active.size >= 3) throw new Error('最多同时处理 3 场，请等一场完成后重试');
     if (this.isUrlRunning(job.url)) throw new Error('同一个链接正在处理，请等待完成后重试');
@@ -440,7 +453,7 @@ export class TextWorkbench {
     const response = await this.model.textSelection(`${scanPrompt}\n只在给定时间范围内选最好的一个完整话题。可以返回空数组。`, units, 'analysis');
     const [candidate] = z.object({ candidates: z.array(candidateSchema).max(1) }).parse(response).candidates;
     if (!candidate) throw new Error('这段没有讲完整的话题，可调整时间范围再试');
-    const clip = await this.selectClip(candidate, candidateUnits(units, candidate), job);
+    const clip = await this.selectClip({ ...candidate, topicAngle: candidate.topicAngle ?? undefined }, candidateUnits(units, candidate), job);
     const current = this.find(jobId);
     this.persist({ ...current, status: 'ready', clips: [...current.clips, clip], message: `已补选 1 条，现有 ${current.clips.length + 1} 条候选` });
     return clip;
@@ -503,7 +516,14 @@ export class TextWorkbench {
     if (!scopedUnits.length) throw new Error('选定时间范围内没有原话，请调整起止时间');
     let feedback: TopicFeedbackRef[] = [];
     let rejectedSpans: RejectedTopicSpan[] = [];
-    const selectionLearning = buildSelectionLearning(this.stored(), job, job.sessionTopic ?? '', this.database.listAccounts?.() ?? [], (refs, spans) => {
+    const accounts = this.database.listAccounts?.() ?? [];
+    const normalizedTeacher = job.teacher?.trim().normalize() ?? '';
+    const matchedAccounts = normalizedTeacher ? accounts.filter(account => account.name.trim().normalize() === normalizedTeacher) : [];
+    const matchedAccount = matchedAccounts.length === 1 ? matchedAccounts[0] : undefined;
+    const teacherId = resolveTeacherId(job.teacher, matchedAccount?.id);
+    const teacherRulePack = resolveTeacherRulePack(job.teacher, matchedAccount);
+    job.teacherId = teacherId;
+    const selectionLearning = buildSelectionLearning(this.stored(), job, job.sessionTopic ?? '', accounts, (refs, spans) => {
       feedback = refs;
       rejectedSpans = spans;
     }, this.retainedLearning());
@@ -515,17 +535,29 @@ export class TextWorkbench {
       }
       return result;
     };
-    const qualified = await this.chooseCandidates(job, scopedUnits, rangeUnitGroups, selectionLearning, rejectedSpans, select);
-    if (qualified.length > MAX_TEXT_CANDIDATES || qualified.length && (feedback.length || job.sessionTopic)) {
+    const qualified = await this.chooseCandidates(job, scopedUnits, rangeUnitGroups, selectionLearning, rejectedSpans, select, teacherId, teacherRulePack);
+    const focusLabel = formatAnalysisRanges(job.focusRanges);
+    if (qualified.length > MAX_TEXT_CANDIDATES || qualified.length && (feedback.length || job.sessionTopic || job.focusRanges?.length)) {
       job.message = '正在从合格话题中择优，最多生成6条文字初稿';
       this.persist(job);
     }
-    const rankingContext = { teacher: job.teacher, model: await this.model.getSelectionIdentity?.(),
-      selectionLearning, sessionTopic: job.sessionTopic, analysisRanges: scope };
+    const rankingContext = {
+      teacher: job.teacher,
+      teacherId,
+      ruleVersion: TEXT_RULE_VERSION,
+      promptVersion: TEXT_PROMPT_VERSION,
+      teacherRulePack,
+      model: await this.model.getSelectionIdentity?.(),
+      selectionLearning,
+      sessionTopic: job.sessionTopic,
+      analysisRanges: scope,
+      focusRanges: job.focusRanges,
+      focusRangesLabel: focusLabel || undefined,
+    };
     const candidates = (await chooseTopSix(qualified, (prompt, input) => select('final', prompt, input), {
       get: hash => this.database.getSetting('text-top-six:' + hash, undefined),
       set: (hash, value) => this.database.setSetting('text-top-six:' + hash, value),
-    }, rankingContext, feedback.length > 0 || Boolean(job.sessionTopic))).slice(0, MAX_TEXT_CANDIDATES);
+    }, rankingContext, feedback.length > 0 || Boolean(job.sessionTopic) || Boolean(job.focusRanges?.length))).slice(0, MAX_TEXT_CANDIDATES);
     if (job.qualityAudit) job.qualityAudit = { ...job.qualityAudit, qualified: qualified.length, approved: candidates.length, outputLimit: MAX_TEXT_CANDIDATES };
     const failures: string[] = [];
     job.failureStage = '整理候选';
@@ -550,7 +582,9 @@ export class TextWorkbench {
   private async chooseCandidates(job: TextJob, units: TextUnit[], rangeUnitGroups: TextUnit[][],
     selectionLearning: ReturnType<typeof buildSelectionLearning>,
     rejectedSpans: RejectedTopicSpan[],
-    select: (stage: TopicFeedbackStage, prompt: string, input: unknown, effort?: 'low' | 'high') => Promise<unknown>): Promise<Candidate[]> {
+    select: (stage: TopicFeedbackStage, prompt: string, input: unknown, effort?: 'low' | 'high') => Promise<unknown>,
+    teacherId: string,
+    teacherRulePack: ReturnType<typeof resolveTeacherRulePack>): Promise<Candidate[]> {
     const modelIdentity = await this.model.getSelectionIdentity?.() ?? { model: 'test-model', baseUrl: '' };
     const scoped = Boolean(job.analysisRanges?.length);
     const groupById = new Map<string, number>();
@@ -561,9 +595,29 @@ export class TextWorkbench {
       return group !== undefined && groupById.has(candidate.endId) && (candidate.crossSpan
         ? Boolean(candidate.unitIds?.every(id => groupById.has(id))) : group === groupById.get(candidate.endId));
     };
-    const fingerprint = createHash('sha256').update(JSON.stringify({ policy: 'audience-value-v5', scanPrompt, qualityPrompt, sessionTopic: job.sessionTopic,
-      analysisRanges: scoped ? job.analysisRanges : undefined, crossSpanScanInstruction, crossSpanAssemblyPrompt,
-      units, source: sourceCacheKey(job.url), teacher: job.teacher?.trim().normalize() ?? '', selectionLearning, rejectedSpans, modelIdentity, thinking: 'scan-low-review-high' })).digest('hex');
+    const focusLabel = formatAnalysisRanges(job.focusRanges);
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      policy: 'r4-three-layer-v1',
+      ruleVersion: TEXT_RULE_VERSION,
+      promptVersion: TEXT_PROMPT_VERSION,
+      teacherId,
+      primaryRoles: ['reach', 'convert', 'share'],
+      teacherRulePack,
+      scanPrompt,
+      qualityPrompt,
+      sessionTopic: job.sessionTopic,
+      analysisRanges: scoped ? job.analysisRanges : undefined,
+      focusRanges: job.focusRanges,
+      crossSpanScanInstruction,
+      crossSpanAssemblyPrompt,
+      units,
+      source: sourceCacheKey(job.url),
+      teacher: job.teacher?.trim().normalize() ?? '',
+      selectionLearning,
+      rejectedSpans,
+      modelIdentity,
+      thinking: 'scan-low-review-high',
+    })).digest('hex');
     const checkpointKey = 'text-selection-cache:' + fingerprint;
     const checkpoint = this.database.getSetting<{ fingerprint: string; candidates: Candidate[]; audit: NonNullable<TextJob['qualityAudit']> } | undefined>(checkpointKey, undefined);
     if (checkpoint?.fingerprint === fingerprint && checkpoint.candidates.every(withinScope)) {
@@ -586,9 +640,18 @@ export class TextWorkbench {
       this.persist(job);
       const window = windows[i];
       const scanKey = `text-scan-checkpoint:${fingerprint}:${i}`;
+      const focusUnitIds = job.focusRanges?.length
+        ? window.filter(unit => job.focusRanges!.some(range => overlapsRange(unit, range))).map(unit => unit.id)
+        : undefined;
       const result = this.database.getSetting<z.infer<typeof scanResult> | undefined>(scanKey, undefined)
         ?? await this.validatedSelection(job, scanPrompt + '\n' + crossSpanScanInstruction,
-          { units: window, selectionLearning, sessionTopic: job.sessionTopic }, raw => {
+          {
+            units: window,
+            selectionLearning,
+            sessionTopic: job.sessionTopic,
+            ...(job.focusRanges?.length ? { focusRanges: job.focusRanges, focusRangesLabel: focusLabel, focusUnitIds } : {}),
+            ...(teacherRulePack ? { teacherRulePack } : {}),
+          }, raw => {
             const parsed = scanResult.parse(raw);
             for (const candidate of [...parsed.candidates, ...parsed.crossSpanRequests ?? []]) candidateUnits(window, candidate);
             const ids = new Set(window.map(unit => unit.id));
@@ -596,7 +659,7 @@ export class TextWorkbench {
             return parsed;
           }, (prompt, input, effort) => select('scan', prompt, input, effort));
       this.database.setSetting(scanKey, result);
-      shortlist.push(...result.candidates);
+      shortlist.push(...result.candidates.map(item => ({ ...item, topicAngle: item.topicAngle ?? undefined })));
       requests.push(...result.crossSpanRequests ?? []);
       for (const id of result.supportUnitIds ?? []) supportIds.add(id);
     }
@@ -641,7 +704,7 @@ export class TextWorkbench {
                 || kept.some(unit => !nearby.has(unit.id) && !supportIds.has(unit.id))
                 || !kept.some(unit => unit.startMs >= start && unit.endMs <= end)) throw new Error(candidateRangeError);
               used.add(number);
-              return { ...candidate, crossSpan: { reason: anchor.reason, value: anchor.value, gap: anchor.gap, support } };
+              return { ...candidate, topicAngle: candidate.topicAngle ?? undefined, crossSpan: { reason: anchor.reason, value: anchor.value, gap: anchor.gap, support } };
             });
           }, (prompt, input) => select('scan', prompt, input));
         this.database.setSetting(assemblyKey, assembled);
@@ -672,9 +735,19 @@ export class TextWorkbench {
         get: hash => this.database.getSetting(`text-quality-batch:${fingerprint}:${hash}`, undefined)
           ?? (scoped ? undefined : this.database.getSetting(`text-quality-batch:${job.id}:${hash}`, undefined)),
         set: (hash, value) => this.database.setSetting(`text-quality-batch:${fingerprint}:${hash}`, value),
-      }, selectionLearning, negativeExamples);
-    job.qualityAudit = { proposed: shortlist.length, approved: screened.candidates.length,
-      extraReview: screened.extraReview, policyVersion: 'audience-value-v5', model: modelIdentity.model, thinking: '初选低强度思考 · 复审高强度思考', decisions: [...assemblyNotes, ...blocked, ...screened.decisions] };
+      }, selectionLearning, negativeExamples, { teacherId, teacherRulePack });
+    job.qualityAudit = {
+      proposed: shortlist.length,
+      approved: screened.candidates.length,
+      extraReview: screened.extraReview,
+      policyVersion: 'r4-three-layer-v1',
+      ruleVersion: TEXT_RULE_VERSION,
+      promptVersion: TEXT_PROMPT_VERSION,
+      teacherId,
+      model: modelIdentity.model,
+      thinking: '初选低强度思考 · 复审高强度思考',
+      decisions: [...assemblyNotes, ...blocked, ...screened.decisions],
+    };
     this.database.setSetting(checkpointKey, { fingerprint, candidates: screened.candidates, audit: job.qualityAudit });
     this.persist(job);
     return screened.candidates;
@@ -705,15 +778,21 @@ export class TextWorkbench {
 
   private async selectClip(candidate: Candidate, units: TextUnit[], job: TextJob): Promise<TextClip> {
     const map = new Map(units.map(unit => [unit.id, unit]));
+    const accounts = this.database.listAccounts?.() ?? [];
+    const normalizedTeacher = job.teacher?.trim().normalize() ?? '';
+    const matchedAccounts = normalizedTeacher ? accounts.filter(account => account.name.trim().normalize() === normalizedTeacher) : [];
+    const matchedAccount = matchedAccounts.length === 1 ? matchedAccounts[0] : undefined;
+    const teacherId = job.teacherId ?? resolveTeacherId(job.teacher, matchedAccount?.id);
+    const teacherRulePack = resolveTeacherRulePack(job.teacher, matchedAccount);
     const editorialLearning = buildTextLearning(this.stored(), job, candidate.name, this.retainedLearning()).context;
-    const learnedSelection = buildSelectionLearning(this.stored(), job, candidate.name, this.database.listAccounts?.() ?? [], undefined, this.retainedLearning());
+    const learnedSelection = buildSelectionLearning(this.stored(), job, candidate.name, accounts, undefined, this.retainedLearning());
     const selectionLearning = learnedSelection && (learnedSelection.selectionFeedback || learnedSelection.accountReference)
       ? { selectionFeedback: learnedSelection.selectionFeedback, accountReference: learnedSelection.accountReference } : undefined;
     let feedback: string | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const raw = await this.model.textSelection(editPrompt + (editorialLearning ? '\n过往改稿经验只用于判断取舍。generalRules 是跨老师的通用经验，teacherExperience 只属于当前老师。以本场内容是否完整为先，仅引用当前 units 的原话。' : ''),
-          { candidate, units, feedback, editorialLearning, selectionLearning }, 'analysis');
+          { candidate, units, feedback, editorialLearning, selectionLearning, ...(teacherRulePack ? { teacherRulePack } : {}) }, 'analysis');
         const plan = modelPlan.parse(raw);
         const hooks = plan.hooks.map(hook => resolveQuote(hook, map));
         const hook = hooks[plan.selectedHook];
@@ -722,8 +801,33 @@ export class TextWorkbench {
         const titles = [...new Set(plan.titles.map(title => title.text))];
         const edit = validateTextEdit({ title: titles[0], hook, repeatHook: false, body }, units);
         if (!edit.body.length) throw new Error('候选缺少正文');
-        return { ...edit, initialEdit: editSnapshot(edit), id: randomUUID(), name: candidate.name, topicValue: candidate.topicValue,
-          completeness: candidate.completeness, units, titles, hooks, notes: plan.notes ?? [] };
+        const primaryRole: TextClipRole = inferPrimaryRole(undefined, candidate.primaryRole);
+        const topicAngle = inferTopicAngle(`${candidate.name} ${edit.title}`, candidate.topicAngle);
+        const angleRotationWarning = detectAngleRotationReminder(
+          this.stored(),
+          job,
+          `${candidate.name} ${edit.title}`,
+          topicAngle,
+          teacherRulePack?.angleRotationDays ?? 14,
+        );
+        return {
+          ...edit,
+          initialEdit: editSnapshot(edit),
+          id: randomUUID(),
+          name: candidate.name,
+          topicValue: candidate.topicValue,
+          completeness: candidate.completeness,
+          units,
+          titles,
+          hooks,
+          notes: plan.notes ?? [],
+          primaryRole,
+          ...(topicAngle ? { topicAngle } : {}),
+          teacherId,
+          ruleVersion: TEXT_RULE_VERSION,
+          promptVersion: TEXT_PROMPT_VERSION,
+          ...(angleRotationWarning ? { angleRotationWarning } : {}),
+        };
       } catch (error) {
         feedback = error instanceof Error ? error.message : String(error);
       }

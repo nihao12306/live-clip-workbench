@@ -397,6 +397,10 @@ const PROCESSING_TASK_STATUSES: ClipTask["status"][] = [
   "generating_previews",
 ];
 
+export function candidateSpeechKey(segments: Pick<TranscriptSegment, "id" | "text">[]): string {
+  return segments.map(({ id, text }) => text.replace(/[^\p{L}\p{N}_]/gu, "") || "#" + id).join("|");
+}
+
 export class TaskProcessor {
   private readonly running = new Set<string>();
   private readonly previewJobs = new Map<string, Promise<Candidate>>();
@@ -923,7 +927,7 @@ export class TaskProcessor {
   ): Candidate[] {
     const byId = new Map(transcript.map((segment) => [segment.id, segment]));
     const dedupe = new Set<string>();
-    const candidates: Candidate[] = [];
+    const rankedCandidates: Array<{ rankingScore: number; candidate: Candidate }> = [];
     for (const modelCandidate of modelCandidates.sort(
       (a, b) => b.internalScore - a.internalScore,
     )) {
@@ -966,14 +970,13 @@ export class TaskProcessor {
         (sum, segment) => sum + Math.max(0, segment.end - segment.start),
         0,
       );
+      const maxAllowedSeconds = Math.max(account.maxClipSeconds, 300) + 20;
       if (
         duration < Math.min(15, account.minClipSeconds) ||
-        duration > account.maxClipSeconds + 20
+        duration > maxAllowedSeconds
       )
         continue;
-      const semanticKey = orderedPicked
-        .map((segment) => segment.text.replace(/\W/g, "").slice(0, 30))
-        .join("|");
+      const semanticKey = candidateSpeechKey(orderedPicked);
       if (dedupe.has(semanticKey)) continue;
       dedupe.add(semanticKey);
       const ordered = orderedPicked.map<EditSegment>((segment, index) => ({
@@ -994,23 +997,18 @@ export class TaskProcessor {
         modelCandidate.hookText,
         transcriptText,
       );
-      if (!isMatureTopic(title, transcriptText)) continue;
-      if (!assessContentDensity(title, hookText, transcriptText).accepted) continue;
-      if (isZengTeacherSelectionAccount(account)) {
-        const assessment = assessSelectionPrinciples(
-          account,
-          title,
-          hookText,
-          transcriptText,
-        );
-        // The deterministic local rubric is authoritative. A model-provided
-        // principleScore is only an additional rejection signal when present.
-        if (!assessment.accepted) continue;
-        if (
-          modelCandidate.principleScore !== undefined
-          && modelCandidate.principleScore < 24
-        ) continue;
-      }
+      // Local code only enforces the minimum physical floor (>=15s, non-chatter/fragment,
+      // policy bans, verbatim transcript provenance). Content density and teacher rubric
+      // scores act strictly as ranking boosts instead of hard kills.
+      const densityAssessment = assessContentDensity(title, hookText, transcriptText);
+      if (!densityAssessment.accepted) continue;
+      const principleAssessment = assessSelectionPrinciples(
+        account,
+        title,
+        hookText,
+        transcriptText,
+      );
+      if (!principleAssessment.accepted) continue;
       const policyMatches = findPolicyMatches(account, [
         title,
         hookText,
@@ -1052,25 +1050,38 @@ export class TaskProcessor {
         },
         platformSafeAreas: account.platformSafeAreas,
       };
-      candidates.push({
-        id: crypto.randomUUID(),
-        taskId: task.id,
-        rank: candidates.length + 1,
-        tier: candidates.length < MAX_FEATURED_CANDIDATES ? "featured" : "more",
-        topicId: modelCandidate.topicId,
-        title,
-        hookText,
-        transcriptText,
-        duration,
-        contextSegments: buildTopicContext(transcript, ordered, account),
-        originalRenderPlan: JSON.parse(JSON.stringify(renderPlan)) as typeof renderPlan,
-        renderPlan,
-        riskFlags,
-        decision: "pending",
-        createdAt: now,
-        updatedAt: now,
+      const rankingScore =
+        (modelCandidate.internalScore ?? 0)
+        + Math.min(12, Math.floor(densityAssessment.score / 5))
+        + principleAssessment.recallBonus;
+      rankedCandidates.push({
+        rankingScore,
+        candidate: {
+          id: crypto.randomUUID(),
+          taskId: task.id,
+          rank: 0,
+          tier: "more",
+          topicId: modelCandidate.topicId,
+          title,
+          hookText,
+          transcriptText,
+          duration,
+          contextSegments: buildTopicContext(transcript, ordered, account),
+          originalRenderPlan: JSON.parse(JSON.stringify(renderPlan)) as typeof renderPlan,
+          renderPlan,
+          riskFlags,
+          decision: "pending",
+          createdAt: now,
+          updatedAt: now,
+        },
       });
     }
-    return candidates;
+    return rankedCandidates
+      .sort((left, right) => right.rankingScore - left.rankingScore)
+      .map((entry, index) => ({
+        ...entry.candidate,
+        rank: index + 1,
+        tier: index < MAX_FEATURED_CANDIDATES ? "featured" : "more",
+      }));
   }
 }

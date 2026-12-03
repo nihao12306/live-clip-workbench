@@ -4,6 +4,11 @@ import {
   isLowInformationPhrase,
   meaningfulLength,
 } from "./candidate-quality";
+import {
+  HU_TEACHER_RULE_PACK,
+  isHuTeacherName,
+  scoreTeacherRecallBonus,
+} from "./teacher-rule-packs";
 
 /**
  * 曾老师账号的内容规则来自 D:/codex/内容选题原则.md。
@@ -113,16 +118,34 @@ export const ZENG_TEACHER_VERIFIED_SAMPLE_PROFILE: SampleLearningProfile = {
   ],
 };
 
+export const HU_TEACHER_SELECTION_PRINCIPLES = `
+账号：胡老师｜全国文科升学决策（R4 阶段 C 沙盒规则包）
+
+定位：面向全国文科生与家长，优先跨省共性升学决策；独立于广东理工词库，专属词库仅作召回与排序加分，不作硬杀门槛。
+三角色单选：
+1. 曝光拉新型（reach）：允许 25–60 秒短强观点、反常识与高传播情绪抓手，豁免长篇条件与行动方案。
+2. 强涨粉转化型（convert）：交付具体选择答案（谁/什么条件/选什么/为什么），转粉率统一按播放量作分母。
+3. 社交转发型（share）：故事、共鸣或避坑见闻，豁免分数线与报考指令。
+
+核心规则（HU-20261129-01~10）：
+${HU_TEACHER_RULE_PACK.rules.map((rule, index) => `${index + 1}. ${rule}`).join("\n")}
+`.trim();
+
 export function isZengTeacherSelectionAccount(account: Pick<AccountProfile, "name" | "selectionPrinciples">): boolean {
   return /曾老师/u.test(account.name) || /广东高考升学类短视频/u.test(account.selectionPrinciples ?? "");
 }
 
-/** Returns the persisted account rules, with a safe built-in default for 曾老师. */
+export function isHuTeacherSelectionAccount(account: Pick<AccountProfile, "name" | "selectionPrinciples">): boolean {
+  return isHuTeacherName(account.name) || /胡老师·全国文科升学决策|全国文科升学决策/u.test(account.selectionPrinciples ?? "");
+}
+
+/** Returns the persisted account rules, with built-in defaults for 曾老师 and 胡老师. */
 export function selectionPrinciplesForAccount(
   account: Pick<AccountProfile, "name" | "selectionPrinciples">,
 ): string {
   return account.selectionPrinciples?.trim()
-    || (isZengTeacherSelectionAccount(account) ? ZENG_TEACHER_SELECTION_PRINCIPLES : "");
+    || (isHuTeacherSelectionAccount(account) ? HU_TEACHER_SELECTION_PRINCIPLES
+      : isZengTeacherSelectionAccount(account) ? ZENG_TEACHER_SELECTION_PRINCIPLES : "");
 }
 
 function distinctMatches(text: string, pattern: RegExp): string[] {
@@ -152,13 +175,15 @@ export interface SelectionPrincipleAssessment {
   accepted: boolean;
   score: number;
   blockers: string[];
+  advisories: string[];
   labels: number;
+  recallBonus: number;
 }
 
 /**
- * Local, deterministic guard for the 曾老师 rules. DeepSeek still performs
- * the semantic ranking, but a malformed or generic model response cannot pass
- * through merely because it has a plausible title.
+ * Local reference rubric & recall bonus scorer.
+ * Only enforces the physical anti-chatter floor (`accepted`); 9-dimension rubric
+ * scores and teacher keyword packs act strictly as model guidance and ranking boosts.
  */
 export function assessSelectionPrinciples(
   account: Pick<AccountProfile, "name" | "selectionPrinciples">,
@@ -166,10 +191,26 @@ export function assessSelectionPrinciples(
   hookText: string,
   transcript: string,
 ): SelectionPrincipleAssessment {
-  if (!isZengTeacherSelectionAccount(account)) {
-    return { accepted: true, score: 0, blockers: [], labels: 0 };
-  }
   const text = `${title} ${hookText} ${transcript}`.replace(/\s+/gu, " ").trim();
+  const physicalBlockers: string[] = [];
+  if (meaningfulLength(transcript) < 6) physicalBlockers.push("正文有效信息过短，疑似无意义碎片");
+  if (isLowInformationPhrase(title) || isLowInformationPhrase(transcript)) {
+    physicalBlockers.push("属于寒暄或无意义碎片");
+  }
+  if (isHuTeacherSelectionAccount(account)) {
+    const recallBonus = scoreTeacherRecallBonus(HU_TEACHER_RULE_PACK, text);
+    return {
+      accepted: physicalBlockers.length === 0,
+      score: recallBonus,
+      blockers: physicalBlockers,
+      advisories: [],
+      labels: 0,
+      recallBonus,
+    };
+  }
+  if (!isZengTeacherSelectionAccount(account)) {
+    return { accepted: true, score: 0, blockers: [], advisories: [], labels: 0, recallBonus: 0 };
+  }
   const decision = /(?:怎么选|如何选|选哪个|值得(?:报|读|选)|能不能|要不要|适不适合|是否|为什么|怎么办|怎么填|报考|志愿|就业|升学|适合谁|不适合|还是|VS|冲|稳|保|走|读医|读工科)/iu.test(text);
   const conflict = /(?:还是|和.{1,18}(?:怎么选|比较|区别)|对比|取舍|代价|冲突|但|但是|不等于|不是.{0,8}而是|一方面|另一方面|稳妥|冲刺|保底|只能|优先|好不好|友好|不友好|更细|拆细|拆分|混在一起|分组)/u.test(text);
   const evidence = /(?:分数|位次|数据|比例|保研|就业|学费|政策|录取|扩招|案例|招聘|学校|专业|年份|招生|时间点)/u.test(text);
@@ -195,16 +236,22 @@ export function assessSelectionPrinciples(
     + (conditional ? 5 : 0)
     + Math.min(5, chain)
     + (clipReady ? 3 : 0);
-  const blockers: string[] = [];
-  if (!decision) blockers.push("没有明确的升学决策问题");
-  if (labels < 2) blockers.push("缺少至少两个具体人群或条件标签");
-  if (!conflict) blockers.push("没有讲清一个主矛盾或取舍");
-  if (!evidence) blockers.push("缺少学校、专业、分数、政策、就业或案例依据");
-  if (!conditional) blockers.push("没有给出适用条件和行动建议");
-  if (chain < 3) blockers.push("现象—原因—证据—建议链条不完整");
-  if (!clipReady) blockers.push("正文信息量不足或标题仍是泛泛知识");
-  if (score < 24) blockers.push(`选题内部评分仅 ${score} 分，低于 24 分生成线`);
-  return { accepted: blockers.length === 0, score, blockers, labels };
+  const advisories: string[] = [];
+  if (!decision) advisories.push("未出现常见升学决策问法（排序参考）");
+  if (labels < 2) advisories.push("具体人群或条件标签少于 2 个（排序参考）");
+  if (!conflict) advisories.push("主矛盾或取舍信号较弱（排序参考）");
+  if (!evidence) advisories.push("学校/专业/分数/政策依据信号较弱（排序参考）");
+  if (!conditional) advisories.push("适用条件或行动建议信号较弱（排序参考）");
+  if (chain < 3) advisories.push("现象—原因—证据—建议链条信号较少（排序参考）");
+  if (score < 24) advisories.push(`参考分 ${score} 分（低于 24 分仅降权不硬拦）`);
+  return {
+    accepted: physicalBlockers.length === 0,
+    score,
+    blockers: physicalBlockers,
+    advisories,
+    labels,
+    recallBonus: Math.min(12, Math.floor(score / 4)),
+  };
 }
 
 export function assertSelectionPrinciples(
@@ -215,6 +262,6 @@ export function assertSelectionPrinciples(
 ): void {
   const assessment = assessSelectionPrinciples(account, title, hookText, transcript);
   if (!assessment.accepted) {
-    throw new Error(`候选未通过曾老师内容选题原则：${assessment.blockers.join("；")}`);
+    throw new Error(`候选未通过物理底线校验：${assessment.blockers.join("；")}`);
   }
 }

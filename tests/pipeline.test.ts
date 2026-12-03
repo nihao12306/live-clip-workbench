@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DatabaseService } from "../src/main/database";
 import type { ModelAdapter } from "../src/main/model-adapter";
 import { SourceAdapterRegistry } from "../src/main/source-adapters";
-import { repairCandidateOpening, TaskProcessor } from "../src/main/task-processor";
+import { candidateSpeechKey, repairCandidateOpening, TaskProcessor } from "../src/main/task-processor";
 import type { Candidate, ClipTask } from "../src/shared/types";
 
 const tempDirs: string[] = [];
@@ -98,6 +98,15 @@ describe("recoverable task pipeline", () => {
     expect(candidates[0].tier).toBe("featured");
     expect(fs.existsSync(candidates[0].previewPath!)).toBe(true);
     db.close();
+  });
+
+  it("keeps distinct Chinese-only candidates and deduplicates the same utterance", () => {
+    const first = candidateSpeechKey([{ id: "s1", text: "选专业先看培养方案。" }]);
+    expect(candidateSpeechKey([{ id: "s2", text: "选学校先看实习机会。" }])).not.toBe(first);
+    expect(candidateSpeechKey([{ id: "s3", text: "选专业先看培养方案！" }])).toBe(first);
+    expect(candidateSpeechKey([{ id: "s4", text: "……" }])).not.toBe(
+      candidateSpeechKey([{ id: "s5", text: "？！" }]),
+    );
   });
 
   it("pauses an active analysis and resumes from the saved checkpoint", async () => {

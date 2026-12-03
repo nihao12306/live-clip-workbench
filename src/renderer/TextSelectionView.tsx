@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { clipTime, editRanges, formatAnalysisRanges, movedTextIds, originalMarks, readingOrder, savedTopicDisposition, savedTopicQuality, textOf, textSourceLabels, topicFeedbackStageLabels, topicVerdictLabels } from '../shared/text-selection';
+import { clipTime, editRanges, formatAnalysisRanges, movedTextIds, originalMarks, parseFocusRangesInput, readingOrder, savedTopicDisposition, savedTopicQuality, textClipRoleLabels, textOf, textSourceLabels, textTopicAngleLabels, topicFeedbackStageLabels, topicVerdictLabels } from '../shared/text-selection';
 import type { TextClip, TextEdit, TextJob, TextJobInput, TextLearningSummary, TextPick, TextRange, TextUnit, TextTopicFeedback, TextTopicVerdict } from '../shared/text-selection';
 import { compareTextBody, finalVersionMatches } from '../shared/text-behavior';
 import { originalTextSource } from '../shared/text-selection';
@@ -44,8 +44,12 @@ type RangeRow = { start: string; end: string };
 const emptyRange = { start: '', end: '' };
 
 function RangeBadge({ job }: { job: TextJob }) {
-  const label = formatAnalysisRanges(job.analysisRanges);
-  return label ? <span className="text-range-badge">范围切片：{label}</span> : null;
+  const scopeLabel = formatAnalysisRanges(job.analysisRanges);
+  const focusLabel = formatAnalysisRanges(job.focusRanges);
+  return <>
+    {scopeLabel && <span className="text-range-badge">范围切片：{scopeLabel}</span>}
+    {focusLabel && <span className="text-range-badge text-focus-badge">重点关注：{focusLabel}</span>}
+  </>;
 }
 
 function sourceLabel(job: TextJob) { return textSourceLabels[job.source ?? 'tingwu']; }
@@ -63,6 +67,7 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   const [url, setUrl] = useState('');
   const [linkNames, setLinkNames] = useState<Record<string, string>>({});
   const [linkTopics, setLinkTopics] = useState<Record<string, string>>({});
+  const [linkFocusRanges, setLinkFocusRanges] = useState<Record<string, string>>({});
   const [linkTeachers, setLinkTeachers] = useState<Record<string, string>>({});
   const [newName, setNewName] = useState<string | null>(null);
   const [topicReason, setTopicReason] = useState('');
@@ -174,11 +179,16 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   }
 
   async function start(sources: TextJobInput[]) {
-    addJobs(await window.workbench.startTextJobs(sources));
+    const resolved = sources.map(input => {
+      const focusRanges = parseFocusRangesInput(linkFocusRanges[input.url]);
+      return focusRanges ? { ...input, focusRanges } : input;
+    });
+    addJobs(await window.workbench.startTextJobs(resolved));
     setUrl('');
     setLinkNames({});
     setLinkTeachers({});
     setLinkTopics({});
+    setLinkFocusRanges({});
   }
 
   function change(patch: Partial<TextEdit>) {
@@ -307,9 +317,13 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
           placeholder="选填，填了会参考这位老师的经验" value={input.teacher ?? ''}
           onChange={event => setLinkTeachers(previous => ({ ...previous, [input.url]: event.target.value }))} />
       </label><label className="text-session-topic">
-        <span>本场主题</span><input aria-label={`回放 ${i + 1} 本场主题`} maxLength={120}
-          placeholder="选填，例如：大学专业怎么选" value={input.sessionTopic ?? ''}
+        <span>本场重点关注话题</span><input aria-label={`回放 ${i + 1} 本场主题`} maxLength={120}
+          placeholder="选填，例如：法学/财经院校对比（优先关注，不排斥其他好题）" value={input.sessionTopic ?? ''}
           onChange={event => setLinkTopics(previous => ({ ...previous, [input.url]: event.target.value }))} />
+      </label><label className="text-session-topic">
+        <span>重点时间段（加权引导）</span><input aria-label={`回放 ${i + 1} 重点时间段`} maxLength={120}
+          placeholder="选填，例如：12:00-25:00、40:00-55:00（优先捞取，不排斥范围外好片段）" value={linkFocusRanges[input.url] ?? ''}
+          onChange={event => setLinkFocusRanges(previous => ({ ...previous, [input.url]: event.target.value }))} />
       </label></div>)}</div>}
       <div className="text-import-actions"><button className="button primary" disabled={!links.length || links.length + running > 3 || busy || dirty}>生成文字候选</button>
         <p className="text-status">处理中 {running}/3{links.length + running > 3 ? ' · 超过并行上限' : ''}</p></div>
@@ -453,7 +467,9 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
         <li key={delivery.documentId}>{delivery.teacher}｜{delivery.title} · {new Date(delivery.exportedAt).toLocaleString()}
           {delivery.url ? <button className="button small" disabled={busy} onClick={() => void perform(() => window.workbench.openFeishuDocument(delivery.url!))}>打开文档</button> : <span> · {delivery.documentId}</span>}</li>)}</ul></details>}
       {job.clips.length > 0 && <div className="text-candidates">{job.clips.map(item => <button key={item.id} className={`button ${item.id === clip?.id ? 'primary' : ''}`}
-        disabled={job.status === 'running' || dirty || busy} onClick={() => { setClipId(item.id); setDraft(null); setSelection(null); setExported(null); }}>{item.name}</button>)}</div>}
+        disabled={job.status === 'running' || dirty || busy} onClick={() => { setClipId(item.id); setDraft(null); setSelection(null); setExported(null); }}>
+        {item.primaryRole ? `[${textClipRoleLabels[item.primaryRole]}] ` : ''}{item.name}
+      </button>)}</div>}
     </div>}
     {job && transcript && <section className="panel text-panel">
       <div className="text-controls"><h2>整场逐字稿</h2><input aria-label="搜索逐字稿" placeholder="查找原文关键词" value={textQuery} onChange={event => { setTextQuery(event.target.value); setTextPage(0); }} /></div>
@@ -549,7 +565,14 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
       <div className="text-controls"><input aria-label="交付标题" value={clip.title} maxLength={200} disabled={busy} onChange={event => change({ title: event.target.value })} />
         <button className="button primary" disabled={busy || !dirty || !clip.title.trim()} onClick={() => void perform(save)}>保存改稿</button>
         <button className="button ghost" disabled={busy || !dirty} onClick={() => { setDraft(saved ?? null); setDirty(false); setSelection(null); }}>撤销未保存修改</button></div>
-      <p className="text-status">原直播 {clipTime(clip.units[0].startMs)}–{clipTime(clip.units.at(-1)!.endMs, true)} · {dirty ? '有未保存修改' : '已保存'}</p>
+      <p className="text-status">
+        原直播 {clipTime(clip.units[0].startMs)}–{clipTime(clip.units.at(-1)!.endMs, true)}
+        {clip.primaryRole ? ` · 主角色：${textClipRoleLabels[clip.primaryRole]}` : ''}
+        {clip.topicAngle ? ` · 角度：${textTopicAngleLabels[clip.topicAngle]}` : ''}
+        {clip.ruleVersion ? ` · 规则 ${clip.ruleVersion}` : ''}
+        {' · '}{dirty ? '有未保存修改' : '已保存'}
+      </p>
+      {clip.angleRotationWarning && <p className="text-error" role="status">{clip.angleRotationWarning}</p>}
       <details><summary>标题候选、开头候选与入选理由</summary>
         <p>{clip.topicValue} · {clip.completeness}</p>
         <div className="text-options">{clip.titles.map(title => <button className="button" key={title} disabled={busy} onClick={() => change({ title })}>{title}</button>)}</div>

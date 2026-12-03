@@ -15,6 +15,7 @@ export interface ContentDensityAssessment {
   substantiveClauses: number;
   signals: ContentSignal[];
   blockers: string[];
+  advisories: string[];
 }
 
 const SIGNAL_PATTERNS: Record<ContentSignal, RegExp> = {
@@ -59,14 +60,19 @@ export function assessContentDensity(
     SIGNAL_PATTERNS[signal].test(normalizedTranscript),
   );
   const blockers: string[] = [];
-  if (meaningfulCharacters < 90) blockers.push("正文有效信息少于 90 字");
-  if (clauses.length < 3) blockers.push("正文不足 3 个独立信息单元");
-  if (!transcriptSignals.includes("decision")) blockers.push("没有明确要解决的决策问题");
-  if (!transcriptSignals.includes("claim")) blockers.push("没有清晰的核心判断或结论");
-  if (!transcriptSignals.includes("evidence")) blockers.push("缺少学校、专业、分数、政策、就业或案例依据");
-  if (!transcriptSignals.includes("condition")) blockers.push("没有说明适用条件、适合谁或不适合谁");
-  if (!transcriptSignals.includes("action")) blockers.push("没有给出观众下一步的行动建议");
-  if (transcriptSignals.length < 4) blockers.push("论证维度不足，不能只靠关键词拼成选题");
+  if (meaningfulCharacters < 6) blockers.push("正文有效信息过短，疑似无意义碎片");
+  if (isLowInformationPhrase(normalizedTranscript) || (normalizedTitle && isLowInformationPhrase(normalizedTitle))) {
+    blockers.push("属于纯寒暄或无意义碎片");
+  }
+  const advisories: string[] = [];
+  if (meaningfulCharacters < 90) advisories.push("正文有效信息少于 90 字（仅作排序参考）");
+  if (clauses.length < 3) advisories.push("正文不足 3 个独立信息单元（仅作排序参考）");
+  if (!transcriptSignals.includes("decision")) advisories.push("未出现常见决策问法（仅作排序参考）");
+  if (!transcriptSignals.includes("claim")) advisories.push("未出现常见结论提示词（仅作排序参考）");
+  if (!transcriptSignals.includes("evidence")) advisories.push("未命中常见数据/学校依据词（仅作排序参考）");
+  if (!transcriptSignals.includes("condition")) advisories.push("未命中常见适用条件词（仅作排序参考）");
+  if (!transcriptSignals.includes("action")) advisories.push("未命中常见行动建议词（仅作排序参考）");
+  if (transcriptSignals.length < 4) advisories.push("常规决策信号较少（仅作排序参考）");
   const score =
     Math.min(20, Math.floor(meaningfulCharacters / 10))
     + Math.min(12, clauses.length * 2)
@@ -78,6 +84,7 @@ export function assessContentDensity(
     substantiveClauses: clauses.length,
     signals,
     blockers,
+    advisories,
   };
 }
 
@@ -88,6 +95,6 @@ export function assertContentDensity(
 ): void {
   const assessment = assessContentDensity(title, hookText, transcript);
   if (!assessment.accepted) {
-    throw new Error(`候选未通过内容密度硬门槛：${assessment.blockers.join("；")}`);
+    throw new Error(`候选未通过物理底线校验：${assessment.blockers.join("；")}`);
   }
 }
