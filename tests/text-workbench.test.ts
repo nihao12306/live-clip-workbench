@@ -88,7 +88,7 @@ describe('场次历史', () => {
     expect(() => app.start([{ url: `${tingwu}one` }, { url: `${tingwu}one#标题` }])).toThrow('重复');
     expect(app.list()).toEqual([]);
     const original = `${tingwu}one?sl=1#原回放`;
-    const jobs = app.start([{ url: original, name: '10月14号示例讲师丁直播回放链接' }, { url: minutes, name: '妙记回放' }, { url: qianwen }]);
+    const jobs = app.start([{ url: original, name: '10月14号毛老师直播回放链接' }, { url: minutes, name: '妙记回放' }, { url: qianwen }]);
     expect(source.readTranscript).toHaveBeenCalledTimes(3);
     expect(() => app.start([{ url: `${tingwu}four` }])).toThrow('最多同时处理');
     await vi.waitFor(() => expect(app.list().map(job => job.status)).not.toContain('running'));
@@ -102,17 +102,17 @@ describe('场次历史', () => {
     restart.dismiss(retry.id);
     expect(restart.list()).toHaveLength(2);
     expect(restart.list().find(job => job.id === jobs[0].id)).toMatchObject({
-      url: `${tingwu}one?sl=1`, originalUrl: original, name: '10月14号示例讲师丁直播回放链接',
+      url: `${tingwu}one?sl=1`, originalUrl: original, name: '10月14号毛老师直播回放链接',
     });
-    restart.rename(jobs[0].id, '示例讲师丁直播回放');
+    restart.rename(jobs[0].id, '毛老师直播回放');
     expect(await restart.transcript(jobs[0].id)).toHaveLength(2);
     expect(source.readTranscript).toHaveBeenCalledTimes(4);
     model.textSelection.mockResolvedValueOnce({ candidates: [{ name: '跨专业', startId: 'S1', endId: 'S2', topicValue: '了解条件', completeness: '讲清条件' }] })
       .mockResolvedValueOnce({ titles: [{ text: '跨专业先看什么' }], hooks: [{ id: 'S1' }], selectedHook: 0, body: [{ id: 'S2' }] });
     const added = await restart.supplement(jobs[0].id, 1000, 9000);
-    restart.recordDelivery(jobs[0].id, added.id, '示例讲师丙', added, { documentId: 'docA' });
+    restart.recordDelivery(jobs[0].id, added.id, '刘老师', added, { documentId: 'docA' });
     expect(restart.list().find(job => job.id === jobs[0].id)).toMatchObject({
-      clips: [added], transcriptCount: 2, teacher: '示例讲师丙', name: '示例讲师丁直播回放', deliveries: [{ documentId: 'docA', clipId: added.id }],
+      clips: [added], transcriptCount: 2, teacher: '刘老师', name: '毛老师直播回放', deliveries: [{ documentId: 'docA', clipId: added.id }],
     });
   });
 
@@ -133,11 +133,11 @@ describe('场次历史', () => {
     model.textSelection.mockResolvedValueOnce({ candidates: [{ ...candidate, completeness: undefined }] });
     const app = new TextWorkbench(database, source, model);
     async function complete(suffix: string, teacher?: string) {
-      const [job] = app.start([{ url: `${tingwu}${suffix}`, name: '示例讲师丙直播', teacher }]);
+      const [job] = app.start([{ url: `${tingwu}${suffix}`, name: '刘老师直播', teacher }]);
       await vi.waitFor(() => expect(app.list().find(item => item.id === job.id)?.status).toBe('ready'));
       return app.list().find(item => item.id === job.id)!;
     }
-    const one = await complete('learning-one', '示例讲师丙');
+    const one = await complete('learning-one', '刘老师');
     expect(source.readTranscript).toHaveBeenCalledTimes(1);
     expect(model.textSelection.mock.calls[1][0]).toContain('completeness');
     expect(model.textSelection.mock.calls[1][2]).toBe('analysis');
@@ -148,32 +148,32 @@ describe('场次历史', () => {
     }
     const editedOne = edit(one);
     expect(app.learningSummary().replays).toBe(0);
-    app.recordDelivery(one.id, editedOne.id, '示例讲师丙', editedOne, { documentId: 'one' });
-    app.recordDelivery(one.id, editedOne.id, '示例讲师丙', editedOne, { documentId: 'one-again' });
-    expect(app.learningSummary().teachers).toMatchObject([{ teacher: '示例讲师丙', replays: 1, rules: [] }]);
-    const two = await complete('learning-two', '示例讲师丙');
+    app.recordDelivery(one.id, editedOne.id, '刘老师', editedOne, { documentId: 'one' });
+    app.recordDelivery(one.id, editedOne.id, '刘老师', editedOne, { documentId: 'one-again' });
+    expect(app.learningSummary().teachers).toMatchObject([{ teacher: '刘老师', replays: 1, rules: [] }]);
+    const two = await complete('learning-two', '刘老师');
     const editedTwo = edit(two);
-    app.recordDelivery(two.id, editedTwo.id, '示例讲师丙', editedTwo, { documentId: 'two' });
+    app.recordDelivery(two.id, editedTwo.id, '刘老师', editedTwo, { documentId: 'two' });
     expect(app.learningSummary().general.rules).toEqual([]);
     expect(app.learningSummary().teachers[0].rules.join('')).toContain('删去点题前的寒暄');
-    await complete('learning-three', '示例讲师丙');
+    await complete('learning-three', '刘老师');
     expect(model.textSelection.mock.calls.at(-1)?.[1]).toMatchObject({ editorialLearning: {
       generalRules: [],
-      teacherExperience: { teacher: '示例讲师丙', rules: expect.arrayContaining([expect.stringContaining('寒暄')]),
+      teacherExperience: { teacher: '刘老师', rules: expect.arrayContaining([expect.stringContaining('寒暄')]),
         examples: expect.arrayContaining([expect.objectContaining({
         hook: { before: '家长朋友们，跨专业先看报考条件。', after: '跨专业先看报考条件。' },
       })]) },
     } });
     await complete('learning-unassigned');
     expect(model.textSelection.mock.calls.at(-1)?.[1]).toMatchObject({ editorialLearning: undefined });
-    const other = await complete('learning-other', '示例讲师丁');
+    const other = await complete('learning-other', '毛老师');
     expect(model.textSelection.mock.calls.at(-1)?.[1]).toMatchObject({ editorialLearning: undefined });
     const editedOther = edit(other);
-    app.recordDelivery(other.id, editedOther.id, '示例讲师丁', editedOther, { documentId: 'other' });
+    app.recordDelivery(other.id, editedOther.id, '毛老师', editedOther, { documentId: 'other' });
     expect(app.learningSummary().general).toMatchObject({
       teachers: 2, replays: 3, rules: expect.arrayContaining([expect.stringContaining('寒暄')]),
     });
-    await complete('learning-other-followup', '示例讲师丁');
+    await complete('learning-other-followup', '毛老师');
     expect(model.textSelection.mock.calls.at(-1)?.[1]).toMatchObject({ editorialLearning: {
       generalRules: expect.arrayContaining([expect.stringContaining('寒暄')]), teacherExperience: undefined,
     } });
@@ -212,6 +212,7 @@ it('23个通过候选只为最终择优的6个生成文字稿', async () => {
   const source = { identify: identifyTextSource, readTranscript: vi.fn(async () => ({ parts, cues: true })) };
   const generated: string[] = [];
   const model = { textSelection: vi.fn(async (prompt: string, input: any, operation: string, effort?: string) => {
+    if (Array.isArray(input)) return { candidates: [candidates[0]] };
     if (prompt.startsWith('你是直播短视频选题编辑')) return { candidates };
     if (prompt.startsWith('你负责最终文字选稿')) {
       expect(generated).toHaveLength(0);
@@ -226,5 +227,9 @@ it('23个通过候选只为最终择优的6个生成文字稿', async () => {
   await vi.waitFor(() => expect(app.list()[0].status).toBe('ready'));
   expect(generated).toEqual(['话题23', '话题21', '话题14', '话题7', '话题5', '话题2']);
   expect(app.list()[0].clips).toHaveLength(6);
-  await expect(app.supplement(job.id, 0, 2000)).rejects.toThrow('最多6条');
+  await expect(app.supplement(job.id, 0, 31 * 60000)).rejects.toThrow('单次补选不超过 30 分钟');
+  const seventh = await app.supplement(job.id, 0, 2000);
+  const eighth = await app.supplement(job.id, 0, 2000);
+  expect(app.list()[0].clips.slice(6)).toEqual([seventh, eighth]);
+  expect(seventh.id).not.toBe(eighth.id);
 });

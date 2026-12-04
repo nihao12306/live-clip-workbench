@@ -1,4 +1,22 @@
 export type TextRange = [start: number, end: number];
+export type TextAnalysisRange = { startMs: number; endMs: number };
+export const TEXT_RULE_VERSION = 'v0.1.80';
+export const TEXT_PROMPT_VERSION = 'v0.1.80-prompt-v1';
+export type TextClipRole = 'reach' | 'convert' | 'share';
+export const textClipRoleLabels: Record<TextClipRole, string> = {
+  reach: '曝光拉新型',
+  convert: '强涨粉转化型',
+  share: '社交转发型',
+};
+export type TextTopicAngle = 'school_choice' | 'score_trend' | 'grad_path' | 'school_title' | 'career_system' | 'pitfall';
+export const textTopicAngleLabels: Record<TextTopicAngle, string> = {
+  school_choice: '院校选择',
+  score_trend: '分数趋势',
+  grad_path: '读研路径',
+  school_title: '单校称号',
+  career_system: '就业体制',
+  pitfall: '避坑',
+};
 export type TextUnit = { id: string; startMs: number; endMs: number; text: string };
 export type TextPick = { id: string; ranges: TextRange[] };
 export type TextReview = { summary: string; issues: { from: number; to: number; why: string; suggestion: string }[] };
@@ -22,6 +40,12 @@ export type TextClip = TextEdit & {
   titles: string[];
   hooks: TextPick[];
   notes: string[];
+  primaryRole?: TextClipRole;
+  topicAngle?: TextTopicAngle;
+  teacherId?: string;
+  ruleVersion?: string;
+  promptVersion?: string;
+  angleRotationWarning?: string;
   topicFeedback?: TextTopicFeedback;
   topicFeedbackHistory?: Array<{ verdict: TextTopicVerdict | 'cleared'; reason: string; teacher: string; updatedAt: string }>;
   confirmedFinal?: TextFinalVersion;
@@ -48,7 +72,10 @@ export type TextLearningSummary = {
   general: { teachers: number; replays: number; rules: string[] };
   teachers: Array<{ teacher: string; replays: number; rules: string[]; examples: TextLearningExample[] }>;
 };
-export type TextJobInput = { url: string; name?: string; teacher?: string; sessionTopic?: string };
+export type TextJobInput = {
+  url: string; name?: string; teacher?: string; sessionTopic?: string;
+  analysisRanges?: TextAnalysisRange[]; focusRanges?: TextAnalysisRange[]; sourceJobId?: string;
+};
 export type TextJob = {
   id: string;
   /** Normalized address used to fetch and deduplicate sources. */
@@ -63,11 +90,15 @@ export type TextJob = {
   source?: TextSourceKind;
   transcriptCount?: number;
   transcriptSavedAt?: string;
+  analysisRanges?: TextAnalysisRange[];
+  focusRanges?: TextAnalysisRange[];
+  sourceJobId?: string;
   sessionTopic?: string;
   teacher?: string;
+  teacherId?: string;
   deliveries?: TextDelivery[];
   topicFeedbackUses?: TopicFeedbackUse[];
-  qualityAudit?: { proposed: number; approved: number; extraReview: boolean; qualified?: number; outputLimit?: number; reused?: boolean; policyVersion?: string; model?: string; thinking?: string; decisions: Array<{ name: string; approved: boolean; reason: string; round?: string; watchReason?: string; valueType?: string }> };
+  qualityAudit?: { proposed: number; approved: number; extraReview: boolean; qualified?: number; outputLimit?: number; reused?: boolean; policyVersion?: string; ruleVersion?: string; promptVersion?: string; teacherId?: string; model?: string; thinking?: string; decisions: Array<{ name: string; approved: boolean; reason: string; round?: string; watchReason?: string; valueType?: string; primaryRole?: TextClipRole; topicAngle?: TextTopicAngle }> };
   failureStage?: '读取逐字稿' | '筛选话题' | '整理候选';
 };
 
@@ -148,4 +179,53 @@ export function clipTime(ms: number, end = false) {
   const parts = [Math.floor(seconds / 60) % 60, seconds % 60];
   if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
   return parts.map(value => String(value).padStart(2, '0')).join(':');
+}
+
+export function normalizeAnalysisRanges(ranges: TextAnalysisRange[]): TextAnalysisRange[] {
+  if (!Array.isArray(ranges) || !ranges.length) throw new Error('请至少填写一段时间范围');
+  const sorted = Array.from(ranges, (range, index) => {
+    if (!range || !Number.isFinite(range.startMs) || range.startMs < 0
+      || !Number.isFinite(range.endMs) || range.endMs <= range.startMs) {
+      throw new Error(`第 ${index + 1} 段时间范围无效，起点须为非负时间，终点须晚于起点`);
+    }
+    return { startMs: range.startMs, endMs: range.endMs };
+  }).sort((a, b) => a.startMs - b.startMs);
+
+  const merged: TextAnalysisRange[] = [];
+  for (const range of sorted) {
+    const previous = merged.at(-1);
+    if (previous && range.startMs <= previous.endMs) previous.endMs = Math.max(previous.endMs, range.endMs);
+    else merged.push(range);
+  }
+  return merged;
+}
+
+export function formatAnalysisRanges(ranges?: TextAnalysisRange[]): string {
+  return ranges?.length ? normalizeAnalysisRanges(ranges).map(({ startMs, endMs }) =>
+    `${clipTime(startMs)}–${clipTime(endMs, true)}`).join('、') : '';
+}
+
+function parseClockMs(value: string): number {
+  const time = value.trim();
+  if (!/^(?:\d+:)?[0-5]?\d:[0-5]\d(?:\.\d{1,3})?$/.test(time)) {
+    throw new Error(`时间格式无效「${time}」，请按 分:秒 或 时:分:秒 填写`);
+  }
+  const [whole, fraction = ''] = time.split('.');
+  return whole.split(':').reduce((total, part) => total * 60 + Number(part), 0) * 1000
+    + Number(fraction.padEnd(3, '0'));
+}
+
+export function parseFocusRangesInput(raw?: string): TextAnalysisRange[] | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const parts = trimmed.split(/[、,，;；\n]+/u).map(item => item.trim()).filter(Boolean);
+  if (!parts.length) return undefined;
+  const parsed = parts.map((segment, index) => {
+    const match = segment.match(/^([0-9:.]+)\s*(?:-|–|—|~|～|至|到)\s*([0-9:.]+)$/u);
+    if (!match) {
+      throw new Error(`第 ${index + 1} 段重点时间格式无效「${segment}」，请按 12:00-25:00 填写`);
+    }
+    return { startMs: parseClockMs(match[1]), endMs: parseClockMs(match[2]) };
+  });
+  return normalizeAnalysisRanges(parsed);
 }

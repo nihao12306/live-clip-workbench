@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { publishTextFinal } from './text-final-delivery';
 import { clipTime, movedTextIds, originalMarks, originalTextSource } from '../shared/text-selection';
 import type { TextClip, TextJob } from '../shared/text-selection';
 import type { TextFeishuExport } from '../shared/types';
@@ -133,6 +134,13 @@ export class FormattedTextExporter {
       });
     }
     return this.serial(document.documentId, async () => {
+      if (clip.confirmedFinal?.status === 'confirmed') {
+        const url = document.url ?? await this.client.textDocumentUrl(document.documentId);
+        if (!url) throw new Error('无法获取飞书文档链接');
+        await publishTextFinal(this.database, this.client, clip, teacher, document.documentId, url);
+        this.database.setSetting('text-feishu-destinations-v1', { ...this.destinations(), [teacher]: url });
+        return { documentId: document.documentId, url, formatVersion: 3 };
+      }
       const key = `text-feishu-formatted:${document.documentId}:${clip.id}`;
       let state = this.database.getSetting<Checkpoint | undefined>(key, undefined);
       if (!state) {

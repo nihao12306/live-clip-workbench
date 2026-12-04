@@ -13,8 +13,16 @@ import type {
 } from "../shared/types";
 import { deriveCandidateTitle } from "./candidate-quality";
 import { chooseOpeningSegment } from "./clip-structure";
-import { selectionPrinciplesForAccount } from "./selection-principles";
+import {
+  isZengTeacherSelectionAccount,
+  selectionPrinciplesForAccount,
+  ZENG_TEACHER_VERIFIED_SAMPLE_PROFILE,
+} from "./selection-principles";
 import { usesAdmissionsReviewPreset } from "../shared/constants";
+import {
+  resolveTeacherRulePack,
+  THREE_ROLE_SELECTION_SPEC,
+} from "./teacher-rule-packs";
 import {
   buildTranscriptAnalysisPlan,
   DEFAULT_ANALYSIS_CHUNKING_OPTIONS,
@@ -562,6 +570,107 @@ export function mergeModelCandidates(
   return [...unique.values()].sort((left, right) => right.internalScore - left.internalScore);
 }
 
+export interface CuratedSampleExample {
+  kind: "positive" | "negative";
+  title: string;
+  summary: string;
+}
+
+export interface CompactSampleGuidance {
+  styleProfile?: SampleLearningProfile;
+  curatedExamples: CuratedSampleExample[];
+}
+
+function compactText(value: string, maxChars: number): string {
+  return value.replace(/\s+/gu, " ").trim().slice(0, maxChars);
+}
+
+/**
+ * Replaces per-window raw 16,000-char sample transcripts with a structured
+ * style profile + 2-3 curated short positive/negative examples.
+ */
+export function buildCompactSampleGuidance(
+  account: Pick<AccountProfile, "name" | "selectionPrinciples" | "sampleTranscript"> & {
+    sampleLearning?: { profile?: SampleLearningProfile };
+  },
+  recentFeedback: Array<{
+    decision: string;
+    reason?: string;
+    title?: string;
+    hook?: string;
+    note?: string;
+  }> = [],
+): CompactSampleGuidance {
+  const isZeng = isZengTeacherSelectionAccount(account);
+  const rawSample = account.sampleTranscript?.trim() ?? "";
+  const styleProfile: SampleLearningProfile | undefined = account.sampleLearning?.profile
+    || (isZeng ? ZENG_TEACHER_VERIFIED_SAMPLE_PROFILE : undefined)
+    || (rawSample
+      ? {
+          version: 1,
+          generatedAt: new Date(0).toISOString(),
+          sampleCount: 1,
+          learnedSampleCount: 1,
+          summary: compactText(rawSample, 240),
+          hookPatterns: [],
+          structurePatterns: [],
+          audienceSignals: [],
+          evidenceSignals: [],
+          toneSignals: [],
+          recommendationPatterns: [],
+          avoidPatterns: ["不复制历史样片原句或事实，仅学习表达结构与选题取舍"],
+          performanceSignals: [],
+        }
+      : undefined);
+
+  const curatedExamples: CuratedSampleExample[] = [];
+  const positives = recentFeedback.filter((item) => item.decision === "approved");
+  const negatives = recentFeedback.filter((item) => item.decision === "rejected");
+
+  for (const item of positives.slice(0, 2)) {
+    const title = compactText(item.title || "历史通过样本", 40);
+    const summary = compactText(
+      [item.hook ? `开头：${item.hook}` : "", item.note ? `备注：${item.note}` : ""]
+        .filter(Boolean)
+        .join("；") || title,
+      180,
+    );
+    curatedExamples.push({ kind: "positive", title, summary });
+  }
+
+  for (const item of negatives.slice(0, 1)) {
+    const title = compactText(item.title || "历史驳回样本", 40);
+    const summary = compactText(
+      [item.reason ? `驳回原因：${item.reason}` : "", item.note ? `备注：${item.note}` : ""]
+        .filter(Boolean)
+        .join("；") || "不建议复用的切法",
+      180,
+    );
+    curatedExamples.push({ kind: "negative", title, summary });
+  }
+
+  if (curatedExamples.length < 2 && rawSample) {
+    const blocks = rawSample
+      .split(/\n{2,}|(?=样本[一二三四五六七八九十\d]+[：:])/u)
+      .map((item) => compactText(item, 180))
+      .filter((item) => item.length >= 16);
+    for (const block of blocks) {
+      if (curatedExamples.length >= 3) break;
+      if (curatedExamples.some((item) => item.summary === block)) continue;
+      curatedExamples.push({
+        kind: "positive",
+        title: compactText(block.split(/[：:。！？]/u)[0] || "历史样片短例", 32),
+        summary: block,
+      });
+    }
+  }
+
+  return {
+    styleProfile,
+    curatedExamples: curatedExamples.slice(0, 3),
+  };
+}
+
 export class DeepSeekModelAdapter implements ModelAdapter {
   private lastCallInfo?: ModelCallInfo;
   private readonly completedAnalysisCalls: ModelCallInfo[] = [];
@@ -831,8 +940,20 @@ export class DeepSeekModelAdapter implements ModelAdapter {
     const windows = analysisPlan.windows;
     const allCandidates: ModelCandidate[] = [];
     const analysisCallStart = this.completedAnalysisCalls.length;
-    const sampleReference = (input.account.sampleTranscript?.trim() ?? "").slice(0, 16_000);
-    const sampleLearningProfile = input.account.sampleLearning?.profile;
+    const compactFeedback = recentFeedback.slice(0, 12).map((item) => ({
+      decision: item.decision,
+      reason: item.rejectionReason,
+      title: item.finalPlan.title,
+      hook: item.finalPlan.hookText,
+      originalTitle: item.originalPlan.title,
+      originalHook: item.originalPlan.hookText,
+      originalSegments: item.originalPlan.segments.length,
+      finalSegments: item.finalPlan.segments.length,
+      note: item.note,
+    }));
+    const sampleGuidance = buildCompactSampleGuidance(input.account, compactFeedback);
+    const teacherRulePack = resolveTeacherRulePack(input.account.name, input.account);
+    const principlesDigest = selectionPrinciplesForAccount(input.account).slice(0, 3_000);
     // Analyze independent windows concurrently, but keep the number of open
     // long-lived requests bounded. mapWithConcurrency writes results by input
     // index, so merge order remains deterministic even when responses finish
@@ -866,25 +987,25 @@ export class DeepSeekModelAdapter implements ModelAdapter {
         const validSegmentIds = new Set(sourceIdByModelId.keys());
         const system = [
           "你是教育类直播短视频编导。只返回 JSON，不解释。",
-          "目标是找观点明确、可理性讨论、表达完整的 30 秒到 3 分钟片段，不刻意制造对立；30 秒和 3 分钟只是边界，不是统一时长目标。",
-          "只保留成熟话题：必须有完整判断、问题、原因、方法或建议，能脱离上下文独立理解。",
-          "内容密度是硬门槛，不是字数门槛：每条必须至少包含 3 个独立信息单元，并同时具备明确决策问题、具体依据（学校/专业/分数/政策/就业/案例）、适用条件和行动建议。只有‘某学校很强’、‘行业不错/不好’、连续评价或把多句口语拼成长段，都不要返回。",
-          "如果原话本身没有完整论证链，就不要用标题或钩子替它补出不存在的结论；宁可返回 0 条。",
-          "selectionPrinciples 是账号级硬规则，不是参考意见；必须逐条执行。若一个候选无法回答规则中的检查问题，宁可不返回，绝不能为了凑数量降低门槛。",
+          THREE_ROLE_SELECTION_SPEC,
+          "时长策略不设一刀切硬截断：成片须至少 15 秒防止残片；曝光拉新型（reach）允许 25–60 秒短强观点；普通单问题优先 1–2.5 分钟；多校横评或合集可保留 3–5 分钟。",
+          "只保留非寒暄、能脱离上下文独立理解的真实观点、故事、对比或答疑；不要求每条都同时塞满字数门槛、5 类关键词或长篇行动方案，相关维度作为排序加分参考而非一刀切杀片。",
+          "如果原话本身没有站得住的核心表达，不要用标题或钩子替它编造不存在的结论；单校题标题与开头应给明确结论钩子（禁“XX怎么样/推荐”类水标题），但必须有原片依据支撑。",
+          "selectionPrinciples 与 teacherRulePack 是账号个性层参考与加分规则；账号专属词库仅用于召回与排序加分，不作硬杀门槛。",
           ...(usesAdmissionsReviewPreset(input.account.selectionPrinciples) ? [
-            "升学决策选题需要讲清一个具体选择，给出判断依据、适用条件和行动建议。",
+            "升学决策选题优先讲清具体选择、判断依据、适用条件和行动建议，作为重点排序加分参考。",
           ] : []),
-          "不要返回寒暄、单个词、肯定/否定、称呼、追问、重复确认或只有数字的片段。title 至少 8 个有效字，segmentIds 对应的原话至少 36 个有效字。",
-          "只能组合输入中同一内容簇的原话，segmentIds 必须来自输入，不得编造或跨场。同一所学校或同一个升学选择下，分数、专业组/科类、地域、就业、政策和家庭偏好属于同一内容簇，允许合并；只有明确转到另一所学校或另一核心选择时才拆分。",
+          "不要返回纯寒暄、单个词、肯定/否定、称呼、追问、重复确认或只有数字的片段。",
+          "只能组合输入中同一内容簇的原话，segmentIds 必须来自输入，不得编造或跨场。同一主题下的相关论据与条件允许合并；只有明确转到另一核心话题时才拆分。",
           "segmentIds 必须从本次输入 segments[].id 原样复制（形如 seg-0、seg-1），禁止使用 analysis-*、原始 UUID、裸序号、时间字符串或任何输入外编号。若无法定位原话，返回 candidates:[]。",
           "只排除明确无意义且独立出现的犹豫音（如‘呃、额’）和确认属于失败重说的内容。‘然后、这个、那个、其实、就是说、所以、但是、对’等词必须结合语境判断：承担顺序、指代、转折、因果、强调或自然语气时必须保留，禁止按词表机械删除；不确定时保留。",
           "账号给出的 forbiddenTopics 和 sensitiveWords 都是硬禁用项；候选原话、标题和钩子只要命中任一项就不要返回。",
-          "账号的 sampleTranscript 只是该账号历史样片的内容与表达参考，不能复制样片原句，不能把样片内容当作本场直播内容，也不能跨场拼接；新的 segmentIds 只能来自本次输入。",
+          "账号的 sampleLearningProfile 与 curatedSampleExamples 只是历史样片和反馈的风格与正反例参考，不能复制样片原句，不能把样片内容当作本场直播内容，也不能跨场拼接；新的 segmentIds 只能来自本次输入。",
           "内容完整性优先于时长：不要为了达到 minClipSeconds 拼接无关句子，也不要把每条候选裁成相近长度；在自然话题边界结束，允许不同话题产生明显不同的时长。",
           "请返回本分析窗口内所有达到质量门槛的候选，不要人为凑数或人为截断；整场直播会合并多个分析窗口的结果，因此全场不设固定数量上限。全场按得分排序后前 3 条作为精选，其余所有通过质量门槛的候选作为可选。宁缺毋滥，不要返回寒暄、日期、更新、单个词或表达不完整的片段。",
           "从 segmentIds 中选出最适合作为开头的一句，写入 openingSegmentId，并把它放在最前；不能改变说话人的真实立场。",
           "重点识别教育承诺、未成年人、断章取义、事实和平台风险。",
-          "内部评分按账号规则的 9 个维度估算，24 分以下不要返回；可在每条中返回 principleScore（0–43），但不要把评分或推荐解释写进 title/hookText。",
+          "可在每条中返回 principleScore（0–43）用于排序加权，不要把评分或推荐解释写进 title/hookText。",
           "最终 content 只输出紧凑、合法、可直接 JSON.parse 的对象，不要在 JSON 外解释；每条候选最多 12 个 segmentIds，risk reason/context 各不超过 60 个字。不要输出任何 reasoning_content 或分析过程。",
           "返回 {candidates:[{topicId,title,hookText,segmentIds,openingSegmentId,riskFlags,internalScore,principleScore}]}。",
         ].join("\n");
@@ -906,25 +1027,24 @@ export class DeepSeekModelAdapter implements ModelAdapter {
             forbiddenTopics: input.account.forbiddenTopics,
             sensitiveWords: input.account.sensitiveWords,
             preferenceSummary: input.account.preferenceSummary,
-            selectionPrinciples: selectionPrinciplesForAccount(input.account).slice(0, 16_000),
-              sampleProfiles: input.account.sampleProfiles ?? [],
-              sampleTranscript: sampleReference || undefined,
-              sampleLearningProfile,
+            selectionPrinciples: principlesDigest || undefined,
+            teacherRulePack: teacherRulePack
+              ? {
+                  packId: teacherRulePack.packId,
+                  packVersion: teacherRulePack.packVersion,
+                  audienceScope: teacherRulePack.audienceScope,
+                  recallKeywords: teacherRulePack.recallKeywords,
+                  rules: teacherRulePack.rules,
+                }
+              : undefined,
+            sampleProfiles: (input.account.sampleProfiles ?? []).slice(0, 10),
+            sampleLearningProfile: sampleGuidance.styleProfile,
+            curatedSampleExamples: sampleGuidance.curatedExamples,
             fillerWords: input.account.fillerWords ?? [],
             minClipSeconds: input.account.minClipSeconds,
             maxClipSeconds: input.account.maxClipSeconds,
           },
-          recentFeedback: recentFeedback.slice(0, 12).map((item) => ({
-            decision: item.decision,
-            reason: item.rejectionReason,
-            title: item.finalPlan.title,
-            hook: item.finalPlan.hookText,
-            originalTitle: item.originalPlan.title,
-            originalHook: item.originalPlan.hookText,
-            originalSegments: item.originalPlan.segments.length,
-            finalSegments: item.finalPlan.segments.length,
-            note: item.note,
-          })),
+          recentFeedback: compactFeedback,
           segments: segmentPayload,
         });
         let parsed: z.infer<typeof responseSchema> | undefined;
@@ -1065,21 +1185,34 @@ export class DeepSeekModelAdapter implements ModelAdapter {
   }> {
     const system =
       "你是教育类短视频运营。只返回 JSON，字段为 title、body、hashtags、pinnedComment、coverText。不得夸大承诺或编造事实。不要在任何字段中出现 blockedTerms。账号样片、结构化风格画像和历史反馈只能用于学习表达结构、信息密度和账号偏好，不能复制样片原句，也不能把样片事实当作当前视频事实；当前视频的事实只能来自 transcript。严格遵守 selectionPrinciples 和 fillerWords。";
-    const profile = input.accountContext?.sampleLearningProfile;
+    const copyGuidance = buildCompactSampleGuidance(
+      {
+        name: input.accountName,
+        selectionPrinciples: input.accountContext?.selectionPrinciples,
+        sampleTranscript: input.accountContext?.sampleTranscript,
+        sampleLearning: input.accountContext?.sampleLearningProfile
+          ? { profile: input.accountContext.sampleLearningProfile }
+          : undefined,
+      },
+      input.recentFeedback ?? [],
+    );
+    const { sampleTranscript: _droppedSampleTranscript, ...compactAccountContext } = input.accountContext ?? {};
     const request = {
       ...input,
       accountContext: input.accountContext
         ? {
-          ...input.accountContext,
-          selectionPrinciples: input.accountContext.selectionPrinciples?.slice(0, 16_000),
-          sampleTranscript: (
-            input.accountContext.sampleTranscript?.trim()
-            || ""
-          ).slice(0, 16_000),
+          ...compactAccountContext,
+          selectionPrinciples: input.accountContext.selectionPrinciples?.slice(0, 3_000),
           sampleProfiles: input.accountContext.sampleProfiles?.slice(0, 10),
-          sampleLearningProfile: profile,
+          sampleLearningProfile: copyGuidance.styleProfile,
+          curatedSampleExamples: copyGuidance.curatedExamples,
         }
-        : profile ? { sampleLearningProfile: profile } : undefined,
+        : copyGuidance.styleProfile || copyGuidance.curatedExamples.length
+          ? {
+              sampleLearningProfile: copyGuidance.styleProfile,
+              curatedSampleExamples: copyGuidance.curatedExamples,
+            }
+          : undefined,
       recentFeedback: input.recentFeedback?.slice(0, 12),
     };
     const content = await this.complete(system, JSON.stringify(request), "copy");

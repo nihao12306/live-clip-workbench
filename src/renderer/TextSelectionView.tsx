@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { clipTime, editRanges, movedTextIds, originalMarks, readingOrder, savedTopicDisposition, savedTopicQuality, textOf, textSourceLabels, topicFeedbackStageLabels, topicVerdictLabels } from '../shared/text-selection';
+import { clipTime, editRanges, formatAnalysisRanges, movedTextIds, originalMarks, parseFocusRangesInput, readingOrder, savedTopicDisposition, savedTopicQuality, textClipRoleLabels, textOf, textSourceLabels, textTopicAngleLabels, topicFeedbackStageLabels, topicVerdictLabels } from '../shared/text-selection';
 import type { TextClip, TextEdit, TextJob, TextJobInput, TextLearningSummary, TextPick, TextRange, TextUnit, TextTopicFeedback, TextTopicVerdict } from '../shared/text-selection';
 import { compareTextBody, finalVersionMatches } from '../shared/text-behavior';
 import { originalTextSource } from '../shared/text-selection';
@@ -29,8 +29,27 @@ function selectionIn(paragraph: HTMLElement): TextRange | null {
 }
 
 function inputTime(value: string) {
-  if (!/^(?:\d+:)?[0-5]?\d:[0-5]\d$/.test(value.trim())) throw new Error('请按 分:秒 或 时:分:秒 输入时间');
-  return value.trim().split(':').reduce((total, part) => total * 60 + Number(part), 0) * 1000;
+  const time = value.trim();
+  if (!/^(?:\d+:)?[0-5]?\d:[0-5]\d(?:\.\d{1,3})?$/.test(time)) throw new Error('请按 分:秒 或 时:分:秒 输入时间');
+  const [whole, fraction = ''] = time.split('.');
+  return whole.split(':').reduce((total, part) => total * 60 + Number(part), 0) * 1000 + Number(fraction.padEnd(3, '0'));
+}
+
+function rangeInputTime(ms: number) {
+  const milliseconds = Math.floor(ms % 1000);
+  return clipTime(ms) + (milliseconds ? `.${String(milliseconds).padStart(3, '0')}` : '');
+}
+
+type RangeRow = { start: string; end: string };
+const emptyRange = { start: '', end: '' };
+
+function RangeBadge({ job }: { job: TextJob }) {
+  const scopeLabel = formatAnalysisRanges(job.analysisRanges);
+  const focusLabel = formatAnalysisRanges(job.focusRanges);
+  return <>
+    {scopeLabel && <span className="text-range-badge">范围切片：{scopeLabel}</span>}
+    {focusLabel && <span className="text-range-badge text-focus-badge">重点关注：{focusLabel}</span>}
+  </>;
 }
 
 function sourceLabel(job: TextJob) { return textSourceLabels[job.source ?? 'tingwu']; }
@@ -48,6 +67,7 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   const [url, setUrl] = useState('');
   const [linkNames, setLinkNames] = useState<Record<string, string>>({});
   const [linkTopics, setLinkTopics] = useState<Record<string, string>>({});
+  const [linkFocusRanges, setLinkFocusRanges] = useState<Record<string, string>>({});
   const [linkTeachers, setLinkTeachers] = useState<Record<string, string>>({});
   const [newName, setNewName] = useState<string | null>(null);
   const [topicReason, setTopicReason] = useState('');
@@ -73,12 +93,22 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   const [textPage, setTextPage] = useState(0);
   const [startAt, setStartAt] = useState('');
   const [endAt, setEndAt] = useState('');
+  const [resliceRanges, setResliceRanges] = useState<RangeRow[]>([emptyRange]);
+  const [activeRange, setActiveRange] = useState(0);
+  const [transcriptTimeTarget, setTranscriptTimeTarget] = useState<'supplement' | 'reslice'>('supplement');
   const [selection, setSelection] = useState<{ id: string; range: TextRange } | null>(null);
   const job = jobs.find(item => item.id === jobId) ?? jobs[0];
   const saved = job?.clips.find(item => item.id === clipId) ?? job?.clips[0];
   const clip = draft?.id === saved?.id ? draft : saved;
   const delivery = job?.deliveries?.find(item => item.clipId === clip?.id);
   useEffect(() => { setTopicReason(''); setTopicVerdict(null); setFinalNote(''); }, [job?.id, clip?.id]);
+  useEffect(() => {
+    setResliceRanges(job?.analysisRanges?.length ? job.analysisRanges.map(range => ({
+      start: rangeInputTime(range.startMs), end: rangeInputTime(range.endMs),
+    })) : [emptyRange]);
+    setActiveRange(0);
+    setTranscriptTimeTarget('supplement');
+  }, [job?.id]);
   const qualityFeedback = saved && savedTopicQuality(saved);
   const dispositionFeedback = saved && savedTopicDisposition(saved);
   const comparison = clip?.initialEdit ? compareTextBody(clip, clip.initialEdit, clip) : undefined;
@@ -125,9 +155,18 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   }
 
   function addJobs(next: TextJob[]) {
-    setJobs(previous => [...next, ...previous.filter(item => !next.some(added =>
-      added.id === item.id || item.status === 'failed' && added.url === item.url))]);
+    setJobs(previous => [...next, ...previous.filter(item => !next.some(added => added.id === item.id))]);
     chooseJob(next[0].id);
+  }
+
+  function updateRange(row: number, field: keyof RangeRow, value: string) {
+    setResliceRanges(previous => previous.map((range, index) => index === row ? { ...range, [field]: value } : range));
+  }
+
+  function setTranscriptTime(field: keyof RangeRow, ms: number) {
+    if (transcriptTimeTarget === 'reslice') updateRange(activeRange, field, rangeInputTime(ms));
+    else if (field === 'start') setStartAt(clipTime(ms));
+    else setEndAt(clipTime(ms, true));
   }
 
   async function deleteJob(item: TextJob) {
@@ -140,11 +179,16 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   }
 
   async function start(sources: TextJobInput[]) {
-    addJobs(await window.workbench.startTextJobs(sources));
+    const resolved = sources.map(input => {
+      const focusRanges = parseFocusRangesInput(linkFocusRanges[input.url]);
+      return focusRanges ? { ...input, focusRanges } : input;
+    });
+    addJobs(await window.workbench.startTextJobs(resolved));
     setUrl('');
     setLinkNames({});
     setLinkTeachers({});
     setLinkTopics({});
+    setLinkFocusRanges({});
   }
 
   function change(patch: Partial<TextEdit>) {
@@ -238,6 +282,9 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   const moved = clip ? movedTextIds(clip) : new Set<string>();
   const sequence = clip ? readingOrder(clip) : [];
   const running = jobs.filter(item => item.status === 'running').length;
+  const hasRunningLink = (item: TextJob) => jobs.some(other => other.url === item.url && other.status === 'running');
+  const resliceDisabled = busy || dirty || !job || hasRunningLink(job) || running >= 3
+    || resliceRanges.some(range => !range.start.trim() || !range.end.trim());
   const links = url.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(pastedLink)
     .map(input => ({ ...input, name: linkNames[input.url] ?? input.name, teacher: linkTeachers[input.url], sessionTopic: linkTopics[input.url] }));
   const teachers = [...new Set([
@@ -257,7 +304,7 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
 
   return <section className="text-workbench">
     <datalist id="text-replay-teachers">{teachers.map(name => <option key={name} value={name} />)}</datalist>
-    <header className="page-header"><div><h1>文字选稿</h1><p>从整场原文中发现值得剪的话题，完成选稿、标注与通读。先严审话题价值与完整性，通过后才逐条编稿；每场最多生成6条，质量不足可少于6条，不凑数。</p></div></header>
+    <header className="page-header"><div><h1>文字选稿</h1><p>自动选稿单次最多生成 6 条。按时间范围重切可生成新场次，整场逐字稿中的手动补选可继续追加。</p></div></header>
     <form className="panel text-panel text-import" onSubmit={event => { event.preventDefault(); void perform(() => start(links)); }}>
       <div className="text-import-heading"><span className="text-eyebrow">开始选稿</span><h2>导入直播回放</h2><p>粘贴分享链接，先保存整场原文，再按内容规则筛选话题。</p></div>
       <textarea aria-label="回放分享链接" rows={3} placeholder="粘贴通义听悟、通义千问录音转写或飞书妙记链接，每行一条" value={url} onChange={event => setUrl(event.target.value)} />
@@ -270,9 +317,13 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
           placeholder="选填，填了会参考这位老师的经验" value={input.teacher ?? ''}
           onChange={event => setLinkTeachers(previous => ({ ...previous, [input.url]: event.target.value }))} />
       </label><label className="text-session-topic">
-        <span>本场主题</span><input aria-label={`回放 ${i + 1} 本场主题`} maxLength={120}
-          placeholder="选填，例如：大学专业怎么选" value={input.sessionTopic ?? ''}
+        <span>本场重点关注话题</span><input aria-label={`回放 ${i + 1} 本场主题`} maxLength={120}
+          placeholder="选填，例如：法学/财经院校对比（优先关注，不排斥其他好题）" value={input.sessionTopic ?? ''}
           onChange={event => setLinkTopics(previous => ({ ...previous, [input.url]: event.target.value }))} />
+      </label><label className="text-session-topic">
+        <span>重点时间段（加权引导）</span><input aria-label={`回放 ${i + 1} 重点时间段`} maxLength={120}
+          placeholder="选填，例如：12:00-25:00、40:00-55:00（优先捞取，不排斥范围外好片段）" value={linkFocusRanges[input.url] ?? ''}
+          onChange={event => setLinkFocusRanges(previous => ({ ...previous, [input.url]: event.target.value }))} />
       </label></div>)}</div>}
       <div className="text-import-actions"><button className="button primary" disabled={!links.length || links.length + running > 3 || busy || dirty}>生成文字候选</button>
         <p className="text-status">处理中 {running}/3{links.length + running > 3 ? ' · 超过并行上限' : ''}</p></div>
@@ -287,9 +338,10 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
           className={`text-history-row ${job?.id === item.id ? 'selected' : ''}`} disabled={dirty || busy}
           onClick={() => { setError(''); chooseJob(item.id); }}>
           <span><b>{item.name || sourceLabel(item)}</b> · {item.status === 'running' ? '处理中' : `${item.failureStage ?? '处理'}失败`}</span>
+          <RangeBadge job={item} />
           <small title={item.message}>{item.message}</small>
         </button>
-        {item.status === 'failed' && <button className="button primary" disabled={running >= 3 || busy || dirty}
+        {item.status === 'failed' && <button className="button primary" disabled={running >= 3 || busy || dirty || hasRunningLink(item)}
           onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(item.id)]); })}>重试</button>}
       </div>)}</div>
     </section>}
@@ -315,19 +367,20 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
     </details>}
     {successful.length > 0 && <section className="panel text-panel">
       <div className="text-controls"><h2>场次历史</h2><input aria-label="搜索场次历史" placeholder="按回放名称、老师、标题、平台或链接搜索" value={historyQuery} onChange={event => setHistoryQuery(event.target.value)} /></div>
-      <p className="text-status">重新生成保留原稿。原文、规则、老师反馈及模型相同时复用选题复审，文字初稿仍会调用模型并产生费用。</p>
+      <p className="text-status">重新生成保留原稿。原文、时间范围、规则、老师反馈及模型相同时可复用选题复审。生成文字初稿仍会调用模型并产生费用。</p>
       <div className="text-history">{history.map(item => <div className="text-pending-row" key={item.id}>
         <button type="button" aria-pressed={job?.id === item.id}
         className={`text-history-row ${job?.id === item.id ? 'selected' : ''}`} disabled={dirty || busy}
         onClick={() => { setError(''); chooseJob(item.id); }}>
         <span><b>{item.name || item.teacher || sourceLabel(item)}</b> · {new Date(item.createdAt).toLocaleString()} · {item.clips.length} 条候选</span>
+        <RangeBadge job={item} />
         <small>{item.clips.map(candidate => candidate.name).join('、') || item.message}</small>
         </button>
         <div className="text-history-actions">
         <button type="button" className="button small" aria-label={'重新生成：' + (item.name || item.teacher || sourceLabel(item))}
-          disabled={running >= 3 || busy || dirty || jobs.some(other => other.url === item.url && other.status === 'running')}
+          disabled={running >= 3 || busy || dirty || hasRunningLink(item)}
           onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(item.id)]); })}>
-          {jobs.some(other => other.url === item.url && other.status === 'running') ? '正在生成…' : '重新生成'}
+          {hasRunningLink(item) ? '正在生成…' : '重新生成'}
         </button>
         <button type="button" className="button small danger" aria-label={'删除：' + (item.name || item.teacher || sourceLabel(item))}
           disabled={busy || dirty} onClick={() => void perform(() => deleteJob(item))}>删除</button>
@@ -338,6 +391,7 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
     {job && <div className="panel text-panel">
       <div className="text-controls">
         <b>{job.name || sourceLabel(job)}</b>
+        <RangeBadge job={job} />
         {job.sessionTopic && <span className="text-status">本场主题：{job.sessionTopic}</span>}
         {job.teacher && <span className="text-status">{job.teacher}</span>}
         <button className="button small" disabled={busy || dirty} onClick={() => { setNewName(job.name ?? ''); setNewTeacher(job.teacher ?? ''); }}>修改回放信息</button>
@@ -347,10 +401,10 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
           else void perform(async () => { setTranscript(await window.workbench.readTextTranscript(job.id)); });
         }}>{transcript ? '收起整场逐字稿' : job.transcriptCount ? '查看整场逐字稿' : '获取整场逐字稿'}</button>
         {job.status === 'failed' && <>
-          <button className="button" disabled={running >= 3 || busy || dirty} onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(job.id)]); })}>重试此回放</button>
+          <button className="button" disabled={running >= 3 || busy || dirty || hasRunningLink(job)} onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(job.id)]); })}>重试此回放</button>
           <button className="button small danger" disabled={busy || dirty}
             onClick={() => void perform(() => deleteJob(job))}>删除失败记录</button>
-          {!job.transcriptCount && <button className="button" disabled={running >= 3 || busy || dirty} onClick={() => void perform(async () => {
+          {!job.transcriptCount && <button className="button" disabled={running >= 3 || busy || dirty || hasRunningLink(job)} onClick={() => void perform(async () => {
             const next = await window.workbench.importTextSubtitle(job.id);
             if (next) addJobs([next]);
           })}>补传 SRT / VTT</button>}
@@ -372,8 +426,36 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
         <button className="button" type="button" disabled={busy} onClick={() => setNewName(null)}>取消</button>
       </form>}
       <p className="text-status" role="status">{job.message}</p>
+      {job.status !== 'running' && <form className="text-reslice" aria-labelledby="text-reslice-heading" onSubmit={event => {
+        event.preventDefault();
+        if (resliceDisabled) return;
+        void perform(async () => {
+          const ranges = resliceRanges.map(range => ({ startMs: inputTime(range.start), endMs: inputTime(range.end) }));
+          addJobs([await window.workbench.resliceTextJob(job.id, ranges)]);
+        });
+      }}>
+        <h3 id="text-reslice-heading">按时间范围重切</h3>
+        <p className="text-status">添加多段有效时间范围可跳过中间带货段。优先复用本地保存的整场原文，生成新的场次记录，保留原场次和已改稿件。</p>
+        {resliceRanges.map((range, index) => <div className="text-controls text-reslice-row" key={index} onFocus={() => setActiveRange(index)}>
+          {resliceRanges.length > 1 && <span>第 {index + 1} 段</span>}
+          <label>起点 <input aria-label={`第 ${index + 1} 段起点`} placeholder="00:00" value={range.start} onChange={event => updateRange(index, 'start', event.target.value)} /></label>
+          <label>终点 <input aria-label={`第 ${index + 1} 段终点`} placeholder="45:00" value={range.end} onChange={event => updateRange(index, 'end', event.target.value)} /></label>
+          {resliceRanges.length > 1 && <button type="button" className="button small" aria-label={`删除第 ${index + 1} 段`} disabled={busy}
+            onClick={() => {
+              setResliceRanges(previous => previous.filter((_, i) => i !== index));
+              setActiveRange(Math.min(index, resliceRanges.length - 2));
+            }}>删除</button>}
+        </div>)}
+        <div className="text-controls">
+          <button type="button" className="button" disabled={busy} onClick={() => {
+            setResliceRanges(previous => [...previous, emptyRange]);
+            setActiveRange(resliceRanges.length);
+          }}>+ 添加一段</button>
+          <button className="button primary" disabled={resliceDisabled}>按范围重切</button>
+        </div>
+      </form>}
       {job.qualityAudit && <details><summary>本场质量复审 · 提名 {job.qualityAudit.proposed} 条，{job.qualityAudit.qualified === undefined ? '通过' : '择优生成'} {job.qualityAudit.approved} 条{job.qualityAudit.extraReview ? ' · 已跨题复核' : ''}{job.qualityAudit.reused ? ' · 复用同条件选题' : ''}</summary>
-        <p className="text-status">每场最多6条进入逐条编稿；复审合格超过6条时先择优，避免逐条生成后再筛。通过表示模型初审，仍需人工审核。</p>
+        <p className="text-status">自动选稿单次最多生成 6 条。复审合格超过 6 条时先择优，再逐条编稿。通过模型复审的候选仍需人工审核。</p>
         <ul>{job.qualityAudit.decisions.map((item, i) => <li key={i}><b>{item.round ? item.round + ' · ' : ''}{item.approved ? '通过' : '未通过'} · {item.name}</b>：{item.watchReason && <span>观看价值：{item.watchReason}；</span>}{item.reason}</li>)}</ul>
       </details>}
       {!!job.topicFeedbackUses?.length && <details><summary>本场反馈发送记录</summary>
@@ -385,7 +467,9 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
         <li key={delivery.documentId}>{delivery.teacher}｜{delivery.title} · {new Date(delivery.exportedAt).toLocaleString()}
           {delivery.url ? <button className="button small" disabled={busy} onClick={() => void perform(() => window.workbench.openFeishuDocument(delivery.url!))}>打开文档</button> : <span> · {delivery.documentId}</span>}</li>)}</ul></details>}
       {job.clips.length > 0 && <div className="text-candidates">{job.clips.map(item => <button key={item.id} className={`button ${item.id === clip?.id ? 'primary' : ''}`}
-        disabled={job.status === 'running' || dirty || busy} onClick={() => { setClipId(item.id); setDraft(null); setSelection(null); setExported(null); }}>{item.name}</button>)}</div>}
+        disabled={job.status === 'running' || dirty || busy} onClick={() => { setClipId(item.id); setDraft(null); setSelection(null); setExported(null); }}>
+        {item.primaryRole ? `[${textClipRoleLabels[item.primaryRole]}] ` : ''}{item.name}
+      </button>)}</div>}
     </div>}
     {job && transcript && <section className="panel text-panel">
       <div className="text-controls"><h2>整场逐字稿</h2><input aria-label="搜索逐字稿" placeholder="查找原文关键词" value={textQuery} onChange={event => { setTextQuery(event.target.value); setTextPage(0); }} /></div>
@@ -396,12 +480,18 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
         <label>起点 <input aria-label="补选起点" placeholder="00:00" value={startAt} onChange={event => setStartAt(event.target.value)} /></label>
         <label>终点 <input aria-label="补选终点" placeholder="05:00" value={endAt} onChange={event => setEndAt(event.target.value)} /></label>
         <button className="button" disabled={busy || dirty || job.status === 'running' || !startAt || !endAt}>在此范围补选</button>
-        <span className="text-status">单次最多 30 分钟，补选会保留已有候选。</span>
+        <span className="text-status">单次最多 30 分钟，补选保留已有候选，可追加到 6 条以上。</span>
       </form>
+      {job.status !== 'running' && <div className="text-controls text-time-target">
+        <label>逐字稿起止时间填入 <select value={transcriptTimeTarget} onChange={event => setTranscriptTimeTarget(event.target.value === 'reslice' ? 'reslice' : 'supplement')}>
+          <option value="supplement">手动补选</option>
+          <option value="reslice">重切第 {activeRange + 1} 段</option>
+        </select></label>
+      </div>}
       <div className="text-source-lines">{filtered.slice(textPage * pageSize, (textPage + 1) * pageSize).map(unit => <div className="text-source-line" key={unit.id}>
         <span className="text-status">{label(unit)}</span><span>{unit.text}</span>
-        <div className="text-controls"><button type="button" className="button small" onClick={() => setStartAt(clipTime(unit.startMs))}>设起点</button>
-          <button type="button" className="button small" onClick={() => setEndAt(clipTime(unit.endMs, true))}>设终点</button></div>
+        <div className="text-controls"><button type="button" className="button small" onClick={() => setTranscriptTime('start', unit.startMs)}>设起点</button>
+          <button type="button" className="button small" onClick={() => setTranscriptTime('end', unit.endMs)}>设终点</button></div>
       </div>)}</div>
       <div className="text-controls"><button className="button small" disabled={textPage === 0} onClick={() => setTextPage(textPage - 1)}>上一页</button>
         <span className="text-status">{textPage + 1}/{pages} 页 · {filtered.length} 段</span>
@@ -475,7 +565,14 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
       <div className="text-controls"><input aria-label="交付标题" value={clip.title} maxLength={200} disabled={busy} onChange={event => change({ title: event.target.value })} />
         <button className="button primary" disabled={busy || !dirty || !clip.title.trim()} onClick={() => void perform(save)}>保存改稿</button>
         <button className="button ghost" disabled={busy || !dirty} onClick={() => { setDraft(saved ?? null); setDirty(false); setSelection(null); }}>撤销未保存修改</button></div>
-      <p className="text-status">原直播 {clipTime(clip.units[0].startMs)}–{clipTime(clip.units.at(-1)!.endMs, true)} · {dirty ? '有未保存修改' : '已保存'}</p>
+      <p className="text-status">
+        原直播 {clipTime(clip.units[0].startMs)}–{clipTime(clip.units.at(-1)!.endMs, true)}
+        {clip.primaryRole ? ` · 主角色：${textClipRoleLabels[clip.primaryRole]}` : ''}
+        {clip.topicAngle ? ` · 角度：${textTopicAngleLabels[clip.topicAngle]}` : ''}
+        {clip.ruleVersion ? ` · 规则 ${clip.ruleVersion}` : ''}
+        {' · '}{dirty ? '有未保存修改' : '已保存'}
+      </p>
+      {clip.angleRotationWarning && <p className="text-error" role="status">{clip.angleRotationWarning}</p>}
       <details><summary>标题候选、开头候选与入选理由</summary>
         <p>{clip.topicValue} · {clip.completeness}</p>
         <div className="text-options">{clip.titles.map(title => <button className="button" key={title} disabled={busy} onClick={() => change({ title })}>{title}</button>)}</div>

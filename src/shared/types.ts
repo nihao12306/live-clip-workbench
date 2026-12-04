@@ -651,6 +651,7 @@ export interface WorkbenchApi {
   getTextExportDestinations(): Promise<Record<string, string>>;
   startTextJobs(inputs: import('./text-selection').TextJobInput[]): Promise<import('./text-selection').TextJob[]>;
   retryTextJob(jobId: string): Promise<import('./text-selection').TextJob>;
+  resliceTextJob(jobId: string, ranges: import('./text-selection').TextAnalysisRange[]): Promise<import('./text-selection').TextJob>;
   dismissTextJob(jobId: string): Promise<void>;
   deleteTextJob(jobId: string): Promise<boolean>;
   renameTextJob(jobId: string, name: string, teacher?: string): Promise<import('./text-selection').TextJob>;

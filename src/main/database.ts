@@ -23,7 +23,14 @@ import {
 } from "../shared/constants";
 import { safeJsonParse } from "../shared/utils";
 import { candidatePolicyTexts, findPolicyMatches } from "./content-policy";
-import { assessSelectionPrinciples } from "./selection-principles";
+import {
+  assessSelectionPrinciples,
+  HU_TEACHER_SELECTION_PRINCIPLES,
+  isHuTeacherSelectionAccount,
+  isZengTeacherSelectionAccount,
+  ZENG_TEACHER_SELECTION_PRINCIPLES,
+  ZENG_TEACHER_VERIFIED_SAMPLE_CONTEXT,
+} from "./selection-principles";
 import { assessContentDensity } from "./content-density";
 import { buildSampleLearningProfileFromTranscript } from "./sample-learning";
 import {
@@ -148,8 +155,45 @@ export class DatabaseService {
         value TEXT NOT NULL
       );
     `);
+    this.migrateSelectionPrinciples();
+    this.migrateVerifiedSampleContext();
     this.migrateSampleLearningProfiles();
     this.persist();
+  }
+
+  /** Bind the supplied 曾老师 rules to existing accounts created by older builds. */
+  private migrateSelectionPrinciples(): void {
+    for (const account of this.listAccounts()) {
+      if (
+        !account.selectionPrinciples?.trim()
+        && isZengTeacherSelectionAccount({ name: account.name, selectionPrinciples: "" })
+      ) {
+        this.saveAccount({
+          ...account,
+          selectionPrinciples: ZENG_TEACHER_SELECTION_PRINCIPLES,
+        });
+      }
+    }
+  }
+
+  /** Seed the verified 6.21 high-performing samples once for 曾老师 accounts. */
+  private migrateVerifiedSampleContext(): void {
+    for (const account of this.listAccounts()) {
+      if (
+        !isZengTeacherSelectionAccount({ name: account.name, selectionPrinciples: account.selectionPrinciples ?? "" })
+        || account.sampleTranscript?.trim()
+      ) {
+        continue;
+      }
+      this.saveAccount({
+        ...account,
+        sampleTranscript: ZENG_TEACHER_VERIFIED_SAMPLE_CONTEXT,
+        preferenceSummary: [
+          account.preferenceSummary,
+          "已验证爆款样本：曾老师 6.21 场两类内容点赞均超过 1000；优先具体分数段、专业组/政策变化、单一取舍、证据密度和条件化建议。",
+        ].filter(Boolean).join("\n"),
+      });
+    }
   }
 
   /** Backfill the structured profile for accounts learned by older builds. */
@@ -221,6 +265,14 @@ export class DatabaseService {
   saveAccount(input: Partial<AccountProfile> & Pick<AccountProfile, "name">): AccountProfile {
     const now = new Date().toISOString();
     const existing = input.id ? this.getAccount(input.id) : undefined;
+    const isZengTeacher = isZengTeacherSelectionAccount({
+      name: input.name,
+      selectionPrinciples: input.selectionPrinciples ?? existing?.selectionPrinciples ?? "",
+    });
+    const isHuTeacher = isHuTeacherSelectionAccount({
+      name: input.name,
+      selectionPrinciples: input.selectionPrinciples ?? existing?.selectionPrinciples ?? "",
+    });
     const sampleProfiles = input.sampleProfiles ?? existing?.sampleProfiles ?? [];
     const sampleSignals = sampleProfiles
       .filter((item) => item.views || item.completionRate)
@@ -242,7 +294,15 @@ export class DatabaseService {
       sampleProfiles,
       sampleTranscript: input.sampleTranscript ?? existing?.sampleTranscript ?? "",
       sampleLearning: input.sampleLearning ?? existing?.sampleLearning,
-      selectionPrinciples: input.selectionPrinciples ?? existing?.selectionPrinciples ?? "",
+      selectionPrinciples: isHuTeacher
+        ? input.selectionPrinciples?.trim()
+          || existing?.selectionPrinciples?.trim()
+          || HU_TEACHER_SELECTION_PRINCIPLES
+        : isZengTeacher
+          ? input.selectionPrinciples?.trim()
+            || existing?.selectionPrinciples?.trim()
+            || ZENG_TEACHER_SELECTION_PRINCIPLES
+          : input.selectionPrinciples ?? existing?.selectionPrinciples ?? "",
       fillerWords: input.fillerWords ?? existing?.fillerWords ?? [],
       platformSafeAreas: input.platformSafeAreas ?? existing?.platformSafeAreas ?? DEFAULT_PLATFORM_SAFE_AREAS,
       subtitleTemplate: input.subtitleTemplate ?? existing?.subtitleTemplate ?? DEFAULT_SUBTITLE_TEMPLATE,

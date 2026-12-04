@@ -4343,6 +4343,13 @@ nav button.active:hover,
 .text-workbench .text-pending-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .text-workbench .text-deliveries li > button { margin-left: 10px; }
 .text-workbench .text-supplement label > input { width: 105px; }
+.text-workbench .text-reslice { display: grid; gap: 10px; margin: 12px 0; padding: 14px; border: 1px solid var(--line); border-radius: 8px; }
+.text-workbench .text-reslice h3, .text-workbench .text-reslice p { margin: 0; }
+.text-workbench .text-reslice-row > label { display: flex; align-items: center; gap: 8px; }
+.text-workbench .text-reslice-row input { width: 130px; font-variant-numeric: tabular-nums; }
+.text-workbench .text-range-badge { color: #244786; background: #edf2fc; border-radius: 6px; padding: 2px 8px; width: fit-content; max-width: 100%; font-size: 12px; overflow-wrap: anywhere; }
+.text-workbench .text-focus-badge { color: #7c4d00; background: #fff5e0; }
+.text-workbench .text-time-target { margin-top: 10px; }
 .text-workbench .text-source-lines { max-height: 380px; overflow-y: auto; margin: 10px 0; }
 .text-workbench .text-source-line { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: baseline; gap: 12px; padding: 8px 0; }
 .text-workbench .text-source-line > span:nth-child(2) { font-family: SimHei, '黑体', sans-serif; }
