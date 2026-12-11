@@ -22,10 +22,11 @@ import type {
   RejectionReason,
   SourceInspection,
   FeishuConnectionInfo,
+  FeishuReplayWatchState,
   TopicContextSegment,
+  UpdateDownloadProgress,
   UpdateInstallRequest,
   UpdateInfo,
-  UpdatePublishResult,
 } from "../shared/types";
 import {
   DEFAULT_CROP_PRESET,
@@ -34,13 +35,41 @@ import {
   PLATFORM_LABELS,
   REJECTION_LABELS,
   STATUS_LABELS,
-  usesAdmissionsReviewPreset,
 } from "../shared/constants";
 import { prepareCandidateSubtitleSync } from "../shared/subtitle-sync";
 import { formatDuration, toFileUrl } from "../shared/utils";
 import { TextSelectionView } from "./TextSelectionView";
+import { TeacherRulesView } from "./TeacherRulesView";
+import bgWeatherSunnyUrl from "./assets/bg-weather-sunny.jpg";
+import bgWeatherCloudyUrl from "./assets/bg-weather-cloudy.jpg";
+import bgWeatherRainyUrl from "./assets/bg-weather-rainy.jpg";
+import bgWeatherNightUrl from "./assets/bg-weather-night.jpg";
+import {
+  defaultFallbackWeather,
+  fetchLiveWeatherSilently,
+  loadCachedWeather,
+  loadCustomWallpaper,
+  loadWeatherPreference,
+  readWallpaperFileWithAutoTheme,
+  saveCustomWallpaper,
+  saveWeatherPreference,
+  WEATHER_PREF_LABELS,
+  type CustomWallpaperConfig,
+  type LiveWeatherInfo,
+  type WeatherPreference,
+  type WeatherScene,
+} from "./weather-scene";
 
-type View = "dashboard" | "accounts" | "review" | "settings" | "text-selection";
+const WEATHER_BACKDROPS: Record<WeatherScene, string> = {
+  sunny: bgWeatherSunnyUrl,
+  cloudy: bgWeatherCloudyUrl,
+  rainy: bgWeatherRainyUrl,
+  night: bgWeatherNightUrl,
+};
+
+type View = "accounts" | "settings" | "text-selection";
+type UiTheme = "light" | "dark";
+const THEME_STORAGE_KEY = "live-clip-workbench-theme-v1";
 type Toast = { kind: "success" | "error" | "info"; text: string };
 type SubtitleSyncNotice = {
   kind: "success" | "warning" | "error" | "info";
@@ -219,6 +248,17 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
         <path d="M18 12a6 6 0 0 0-10.5-4M6 12a6 6 0 0 0 10.5 4" />
       </>
     ),
+    sun: (
+      <>
+        <circle cx="12" cy="12" r="4" />
+        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+      </>
+    ),
+    moon: (
+      <>
+        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+      </>
+    ),
   };
   return (
     <svg
@@ -330,38 +370,50 @@ function updateInstallRequest(info?: UpdateInfo | null): UpdateInstallRequest | 
   if (!info) return undefined;
   if (info.githubAssetId !== undefined) return { githubAssetId: info.githubAssetId };
   if (info.installerPath) return { installerPath: info.installerPath };
-  if (info.feishuFileToken) {
-    return {
-      feishuFileToken: info.feishuFileToken,
-      installerFileName: info.installerFileName,
-    };
-  }
-  if (info.feishuFileChunks?.length) {
-    return {
-      feishuFileChunks: info.feishuFileChunks,
-      installerFileName: info.installerFileName,
-      installerSize: info.installerSize,
-      installerSha256: info.installerSha256,
-    };
-  }
   return undefined;
+}
+
+function formatBytesMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDownloadProgressText(progress: UpdateDownloadProgress | null): string {
+  if (!progress) return "正在准备下载…";
+  if (progress.totalBytes > 0) {
+    return `正在下载 ${progress.percent}%（${formatBytesMb(progress.receivedBytes)} / ${formatBytesMb(progress.totalBytes)}）`;
+  }
+  return `正在下载（已接收 ${formatBytesMb(progress.receivedBytes)}）`;
 }
 
 function App() {
   const [view, setView] = useState<View>("text-selection");
+  const [editorFocused, setEditorFocused] = useState(false);
+  const [weatherPref, setWeatherPref] = useState<WeatherPreference>(() => loadWeatherPreference());
+  const [customWallpaper, setCustomWallpaper] = useState<CustomWallpaperConfig | null>(
+    () => loadCustomWallpaper(),
+  );
+  const [liveWeather, setLiveWeather] = useState<LiveWeatherInfo>(
+    () => loadCachedWeather() ?? defaultFallbackWeather(),
+  );
+  const usingCustom = weatherPref === "custom" && Boolean(customWallpaper?.dataUrl);
+  const weatherScene: WeatherScene =
+    weatherPref === "auto" || weatherPref === "custom" ? liveWeather.scene : weatherPref;
+  const theme: UiTheme = usingCustom
+    ? (customWallpaper?.theme ?? "light")
+    : weatherScene === "night"
+      ? "dark"
+      : "light";
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(EMPTY_SNAPSHOT);
   const [toast, setToast] = useState<Toast | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string>();
   const [accountModal, setAccountModal] = useState<
     AccountProfile | "new" | null
   >(null);
   const [taskModal, setTaskModal] = useState(false);
-  const [reviewTaskId, setReviewTaskId] = useState<string | undefined>();
   const [backfillOpen, setBackfillOpen] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [lastRefreshedAt, setLastRefreshedAt] = useState<string>();
   const refreshingRef = useRef(false);
 
   const notify = useCallback((next: Toast) => {
@@ -386,12 +438,34 @@ function App() {
     return () => window.clearInterval(timer);
   }, [checkForAvailableUpdate]);
 
+  useEffect(() => {
+    return window.workbench.onUpdateDownloadProgress((progress) => {
+      setDownloadProgress(progress);
+    });
+  }, []);
+
+  const openReleasePage = async (url?: string) => {
+    if (!url) return;
+    try {
+      await window.workbench.openExternalUrl(url);
+    } catch (error) {
+      notify({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   const installAvailableUpdate = async () => {
     const request = updateInstallRequest(updateInfo);
     if (!request || installingUpdate) return;
     setInstallingUpdate(true);
+    setDownloadProgress(null);
     try {
       await window.workbench.installUpdate(request);
+      if (updateInfo?.installHint) {
+        notify({ kind: "info", text: updateInfo.installHint });
+      }
     } catch (error) {
       notify({
         kind: "error",
@@ -399,16 +473,15 @@ function App() {
       });
     } finally {
       setInstallingUpdate(false);
+      setDownloadProgress(null);
     }
   };
 
   const refresh = useCallback(async () => {
     if (refreshingRef.current) return;
     refreshingRef.current = true;
-    setRefreshing(true);
     try {
       setSnapshot(await window.workbench.getSnapshot());
-      setLastRefreshedAt(new Date().toISOString());
     } catch (error) {
       notify({
         kind: "error",
@@ -416,9 +489,92 @@ function App() {
       });
     } finally {
       refreshingRef.current = false;
-      setRefreshing(false);
     }
   }, [notify]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    saveWeatherPreference(weatherPref);
+  }, [theme, weatherPref]);
+
+  const handleCustomWallpaperFile = useCallback(
+    async (file: File) => {
+      try {
+        const next = await readWallpaperFileWithAutoTheme(file);
+        saveCustomWallpaper(next);
+        setCustomWallpaper(next);
+        setWeatherPref("custom");
+        notify({ kind: "success", text: "已切换为自定义壁纸，并自动匹配字色" });
+      } catch (error) {
+        notify({
+          kind: "error",
+          text: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    [notify],
+  );
+
+  useEffect(() => {
+    let activeFlag = true;
+    const syncWeather = async () => {
+      const next = await fetchLiveWeatherSilently();
+      if (activeFlag && next) setLiveWeather(next);
+    };
+    if (!loadCachedWeather()) {
+      void syncWeather();
+    }
+    const timer = window.setInterval(() => void syncWeather(), 3 * 60 * 60 * 1000);
+    return () => {
+      activeFlag = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    let activeTiltEl: HTMLElement | null = null;
+    const onPointerMove = (event: PointerEvent) => {
+      const target = (event.target as HTMLElement | null)?.closest<HTMLElement>(
+        ".ts-command-shell, .ts-quick-pill, .crystal-card",
+      );
+      if (target) {
+        const rect = target.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        target.style.setProperty("--mx", `${x}px`);
+        target.style.setProperty("--my", `${y}px`);
+        if (target.classList.contains("ts-quick-pill") || target.classList.contains("ts-session-card")) {
+          if (activeTiltEl && activeTiltEl !== target) activeTiltEl.style.transform = "";
+          activeTiltEl = target;
+          const nx = x / rect.width - 0.5;
+          const ny = y / rect.height - 0.5;
+          const rotY = nx * 8;
+          const rotX = -ny * 7;
+          const lift = target.classList.contains("ts-session-card") ? -7 : -5;
+          target.style.transform = `perspective(900px) translateY(${lift}px) scale(1.02) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg)`;
+        } else if (activeTiltEl) {
+          activeTiltEl.style.transform = "";
+          activeTiltEl = null;
+        }
+      } else if (activeTiltEl) {
+        activeTiltEl.style.transform = "";
+        activeTiltEl = null;
+      }
+    };
+    const onPointerLeave = () => {
+      if (activeTiltEl) {
+        activeTiltEl.style.transform = "";
+        activeTiltEl = null;
+      }
+    };
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("blur", onPointerLeave);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("blur", onPointerLeave);
+      onPointerLeave();
+    };
+  }, []);
 
   useEffect(() => {
     void refresh();
@@ -426,61 +582,90 @@ function App() {
     return () => window.clearInterval(timer);
   }, [refresh]);
 
-  const openReview = (taskId: string) => {
-    setReviewTaskId(taskId);
-    setView("review");
-  };
+  const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
+  const compactRail = view === "text-selection" && editorFocused;
+
+  const weatherCaption =
+    weatherPref === "auto"
+      ? liveWeather.label
+      : WEATHER_PREF_LABELS[weatherPref];
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark">
-            <Icon name="spark" />
-          </div>
-          <div>
-            <strong>闪剪</strong>
-            <span>LIVE CLIP STUDIO</span>
-          </div>
-        </div>
+    <div
+      className={`app-shell crystal-shell ${compactRail ? "rail-compact" : ""}`}
+      data-theme={theme}
+      data-weather={usingCustom ? "custom" : weatherScene}
+      data-platform={isMac ? "mac" : "other"}
+    >
+      <svg width="0" height="0" style={{ position: "absolute", pointerEvents: "none" }} aria-hidden>
+        <defs>
+          <filter id="liquid-glass-lens" x="-10%" y="-10%" width="120%" height="120%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.008 0.012" numOctaves={2} seed={7} result="noise" />
+            <feGaussianBlur in="noise" stdDeviation={3} result="softNoise" />
+            <feDisplacementMap in="SourceGraphic" in2="softNoise" scale={14} xChannelSelector="R" yChannelSelector="G" />
+          </filter>
+        </defs>
+      </svg>
+      <div
+        className="silk-backdrop"
+        style={{
+          backgroundImage: `url(${usingCustom ? customWallpaper!.dataUrl : WEATHER_BACKDROPS[weatherScene]})`,
+        }}
+        aria-hidden
+      />
+      <div className="weather-tint" aria-hidden />
+      {isMac && <div className="window-drag-strip" aria-hidden />}
+      <aside className="sidebar crystal-rail">
         <nav aria-label="主导航">
-          <button className={view === "text-selection" ? "active" : ""} onClick={() => setView("text-selection")}>
-            <Icon name="clipboard" />
+          <button
+            className={view === "text-selection" ? "active" : ""}
+            title="文字选稿"
+            onClick={() => setView("text-selection")}
+          >
+            <Icon name="clipboard" size={20} />
             <span>文字选稿</span>
           </button>
           <button
-            className={view === "dashboard" ? "active" : ""}
-            onClick={() => setView("dashboard")}
-          >
-            <Icon name="home" />
-            <span>工作台</span>
-          </button>
-          <button
             className={view === "accounts" ? "active" : ""}
+            title="老师规则"
             onClick={() => setView("accounts")}
           >
-            <Icon name="users" />
-            <span>老师账号</span>
-          </button>
-          <button
-            className={view === "review" ? "active" : ""}
-            onClick={() => setView("review")}
-          >
-            <Icon name="play" />
-            <span>候选审核</span>
-            <em>{snapshot.pendingCandidates || ""}</em>
+            <Icon name="users" size={20} />
+            <span>老师规则</span>
           </button>
           <button
             className={view === "settings" ? "active" : ""}
+            title="本地设置"
             onClick={() => setView("settings")}
           >
-            <Icon name="settings" />
+            <Icon name="settings" size={20} />
             <span>本地设置</span>
           </button>
         </nav>
-        <div className="sidebar-foot">
-          <span className="local-dot" />
-          视频在本机渲染
+        <div className="sidebar-bottom">
+          <button
+            type="button"
+            className="theme-toggle-pill"
+            onClick={() => {
+              if (usingCustom && customWallpaper) {
+                const flipped: CustomWallpaperConfig = {
+                  ...customWallpaper,
+                  theme: customWallpaper.theme === "dark" ? "light" : "dark",
+                };
+                saveCustomWallpaper(flipped);
+                setCustomWallpaper(flipped);
+                return;
+              }
+              setWeatherPref((prev) =>
+                weatherScene === "night"
+                  ? (prev === "night" ? liveWeather.dayScene : "cloudy")
+                  : "night",
+              );
+            }}
+            title={theme === "light" ? "切换为深色字/夜间玻璃窗" : "切换为浅色字/日间玻璃窗"}
+          >
+            <Icon name={theme === "light" ? "moon" : "sun"} size={16} />
+          </button>
         </div>
       </aside>
       <main className="main-content">
@@ -491,7 +676,11 @@ function App() {
             </div>
             <div className="update-banner-copy">
               <strong>发现 {updateInfo.platform === "darwin" ? "Mac" : "Windows"} 新版本 {updateInfo.version}</strong>
-              <span>{updateInfo.notes || updateInfo.message}</span>
+              <span>
+                {installingUpdate
+                  ? formatDownloadProgressText(downloadProgress)
+                  : updateInfo.notes || updateInfo.message}
+              </span>
             </div>
             <div className="update-banner-actions">
               {updateInstallRequest(updateInfo) ? (
@@ -501,10 +690,18 @@ function App() {
                   onClick={() => void installAvailableUpdate()}
                 >
                   {installingUpdate
-                    ? "正在下载更新…"
+                    ? `${downloadProgress?.percent ?? 0}%`
                     : updateInfo.platform === "darwin"
-                      ? "打开更新包"
+                      ? "应用内下载"
                       : "立即更新"}
+                </button>
+              ) : null}
+              {updateInfo.releaseUrl ? (
+                <button
+                  className="button secondary small"
+                  onClick={() => void openReleasePage(updateInfo.releaseUrl)}
+                >
+                  浏览器下载
                 </button>
               ) : null}
               <button
@@ -516,44 +713,29 @@ function App() {
             </div>
           </div>
         )}
-        {view === "dashboard" && (
-          <Dashboard
-            snapshot={snapshot}
-            refresh={refresh}
-            notify={notify}
-            onNewTask={() => setTaskModal(true)}
-            onNewAccount={() => setAccountModal("new")}
-            onReview={openReview}
-            onOpenBackfill={() => setBackfillOpen(true)}
-            isRefreshing={refreshing}
-            lastRefreshedAt={lastRefreshedAt}
-          />
-        )}
         {view === "accounts" && (
-          <AccountsView
+          <TeacherRulesView
             accounts={snapshot.accounts}
-            onEdit={setAccountModal}
-            onNew={() => setAccountModal("new")}
-            notify={notify}
-            refresh={refresh}
-          />
-        )}
-        {view === "review" && (
-          <ReviewView
-            tasks={snapshot.tasks}
-            accounts={snapshot.accounts}
-            initialTaskId={reviewTaskId}
             notify={notify}
             refresh={refresh}
           />
         )}
         <div hidden={view !== "text-selection"}>
-          <TextSelectionView active={view === "text-selection"} accounts={snapshot.accounts} />
+          <TextSelectionView
+            active={view === "text-selection"}
+            accounts={snapshot.accounts}
+            onAccountsChanged={refresh}
+            onStageChange={(stage) => setEditorFocused(stage === "editor")}
+            weatherCaption={weatherCaption}
+          />
         </div>
         {view === "settings" && (
           <SettingsView
             notify={notify}
             onSettingsSaved={checkForAvailableUpdate}
+            weatherPref={weatherPref}
+            onWeatherPrefChange={setWeatherPref}
+            onCustomWallpaperFile={handleCustomWallpaperFile}
           />
         )}
       </main>
@@ -1403,7 +1585,25 @@ function AccountEditor({
               <input
                 value={form.name ?? ""}
                 onChange={(e) => update("name", e.target.value)}
-                placeholder="例如：张老师升学规划"
+                placeholder="例如：胡老师"
+              />
+            </Field>
+            <Field
+              label="常用别名（选填）"
+              hint="用逗号分隔；选稿或同步飞书时填这些别名也会精准匹配到本老师，绝不串号"
+            >
+              <input
+                value={(form.aliases ?? []).join("，")}
+                onChange={(e) =>
+                  update(
+                    "aliases",
+                    e.target.value
+                      .split(/[，,]/)
+                      .map((value) => value.trim())
+                      .filter(Boolean),
+                  )
+                }
+                placeholder="例如：胡老师文科，老胡"
               />
             </Field>
             <Field label="教育细分领域">
@@ -1491,7 +1691,11 @@ function AccountEditor({
           </Field>
           <Field
             label="内容选题原则（账号硬规则）"
-            hint="可粘贴账号的选题原则。首行写「升学决策选题预设」可启用额外的本地校验。"
+            hint={
+              /曾老师/u.test(form.name ?? "")
+                ? "已绑定《内容选题原则.md》：DeepSeek 提示与本地候选校验都会严格执行"
+                : "可粘贴本账号专属选题原则；保存后会作为 DeepSeek 的硬规则"
+            }
           >
             <textarea
               value={form.selectionPrinciples ?? ""}
@@ -3238,7 +3442,7 @@ function ReviewView({
                 <div className="segment-heading">
                   <strong>话题前后文</strong>
                   <span>
-                    {account && (usesAdmissionsReviewPreset(account.selectionPrinciples)
+                    {account && (/曾老师/u.test(account.name) || /广东高考升学类短视频/u.test(account.selectionPrinciples ?? "")
                       ? "前后各延展 90 秒"
                       : "前后各延展 60 秒")}
                     ；已按前文/当前入片/后文聚合，可对照原话、选范围并加入成片
@@ -3722,25 +3926,54 @@ function PerformanceModal({
 function SettingsView({
   notify,
   onSettingsSaved,
+  weatherPref,
+  onWeatherPrefChange,
+  onCustomWallpaperFile,
 }: {
   notify: (toast: Toast) => void;
   onSettingsSaved: () => Promise<void>;
+  weatherPref: WeatherPreference;
+  onWeatherPrefChange: (next: WeatherPreference) => void;
+  onCustomWallpaperFile: (file: File) => Promise<void>;
 }) {
+  const customBgInputRef = useRef<HTMLInputElement>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [apiKey, setApiKey] = useState("");
   const [feishuAppSecret, setFeishuAppSecret] = useState("");
   const [feishuStatus, setFeishuStatus] = useState<FeishuConnectionInfo | null>(null);
+  const [bitableTargets, setBitableTargets] = useState<import("../shared/types").FeishuBitableTargetsState | null>(null);
+  const [scheduleTableUrl, setScheduleTableUrl] = useState("");
+  const [perfTableUrl, setPerfTableUrl] = useState("");
+  const [bitableBusy, setBitableBusy] = useState(false);
+  const [watchState, setWatchState] = useState<FeishuReplayWatchState | null>(null);
+  const [newWatchUrl, setNewWatchUrl] = useState("");
+  const [watchBusy, setWatchBusy] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [releaseNotes, setReleaseNotes] = useState("");
+  const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
   const [testingModel, setTestingModel] = useState(false);
   useEffect(() => {
     void Promise.all([
       window.workbench.getSettings(),
       window.workbench.getFeishuStatus(),
-    ]).then(([savedSettings, status]) => {
+      window.workbench.getFeishuReplayWatchState?.(),
+      window.workbench.getFeishuBitableTargets(),
+    ]).then(([savedSettings, status, watch, targets]) => {
       setSettings(savedSettings);
       setFeishuStatus(status);
+      setWatchState(watch ?? null);
+      setBitableTargets(targets);
+      setScheduleTableUrl(targets.schedule.url ?? "");
+      setPerfTableUrl(targets.performance.url ?? "");
+    });
+    const timer = window.setInterval(() => {
+      void window.workbench.getFeishuReplayWatchState().then(setWatchState).catch(() => {});
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    return window.workbench.onUpdateDownloadProgress((progress) => {
+      setDownloadProgress(progress);
     });
   }, []);
   if (!settings)
@@ -3751,10 +3984,6 @@ function SettingsView({
     );
   const chooseDir = async (key: "workspacePath" | "feishuSyncPath") => {
     const paths = await window.workbench.selectFiles({ type: "directory" });
-    if (paths[0]) setSettings({ ...settings, [key]: paths[0] });
-  };
-  const chooseBinary = async (key: "ffmpegPath" | "ffprobePath") => {
-    const paths = await window.workbench.selectFiles({ type: "binary" });
     if (paths[0]) setSettings({ ...settings, [key]: paths[0] });
   };
   const save = async () => {
@@ -3778,6 +4007,36 @@ function SettingsView({
       });
     }
   };
+  const saveBitableTargets = async (reset = false) => {
+    setBitableBusy(true);
+    try {
+      const next = await window.workbench.saveFeishuBitableTargets(
+        reset
+          ? { reset: true }
+          : {
+              scheduleUrl: scheduleTableUrl.trim() || undefined,
+              performanceUrl: perfTableUrl.trim() || undefined,
+            },
+      );
+      setBitableTargets(next);
+      setScheduleTableUrl(next.schedule.url ?? "");
+      setPerfTableUrl(next.performance.url ?? "");
+      notify({
+        kind: "success",
+        text: reset
+          ? "已恢复团队默认排期表与表现明细表"
+          : `已绑定：排期「${next.schedule.tableName || "默认"}」· 表现「${next.performance.tableName || "默认"}」`,
+      });
+    } catch (error) {
+      notify({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setBitableBusy(false);
+    }
+  };
+
   const connectFeishu = async () => {
     try {
       const saved = await window.workbench.saveSettings({
@@ -3788,6 +4047,7 @@ function SettingsView({
       setFeishuAppSecret("");
       const status = await window.workbench.connectFeishu();
       setFeishuStatus(status);
+      setWatchState(await window.workbench.getFeishuReplayWatchState());
       notify({ kind: "success", text: status.message });
     } catch (error) {
       notify({
@@ -3797,29 +4057,78 @@ function SettingsView({
       setFeishuStatus(await window.workbench.getFeishuStatus());
     }
   };
+  const toggleWatchEnabled = async () => {
+    if (!watchState) return;
+    try {
+      const next = await window.workbench.setFeishuReplayWatchEnabled(!watchState.enabled);
+      setWatchState(next);
+      notify({ kind: "info", text: next.enabled ? "已开启自动读取飞书回放表" : "已暂停自动读取飞书回放表" });
+    } catch (error) {
+      notify({ kind: "error", text: error instanceof Error ? error.message : String(error) });
+    }
+  };
+  const syncWatchNow = async () => {
+    setWatchBusy(true);
+    try {
+      const result = await window.workbench.syncFeishuReplayWatchNow();
+      setWatchState(result.state);
+      notify({
+        kind: result.errors.length && result.errors.length === result.checkedSources ? "error" : "success",
+        text: result.message,
+      });
+    } catch (error) {
+      notify({ kind: "error", text: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setWatchBusy(false);
+    }
+  };
+  const addWatchSource = async () => {
+    if (!newWatchUrl.trim()) return;
+    setWatchBusy(true);
+    try {
+      const next = await window.workbench.addFeishuReplayWatchSource({ url: newWatchUrl.trim() });
+      setWatchState(next);
+      setNewWatchUrl("");
+      notify({ kind: "success", text: next.lastMessage || "已添加飞书回放表" });
+    } catch (error) {
+      notify({ kind: "error", text: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setWatchBusy(false);
+    }
+  };
+  const importLatestWatchSource = async (id: string) => {
+    setWatchBusy(true);
+    try {
+      const result = await window.workbench.importLatestFromFeishuWatchSource(id);
+      setWatchState(result.state);
+      notify({ kind: "success", text: result.message });
+    } catch (error) {
+      notify({ kind: "error", text: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setWatchBusy(false);
+    }
+  };
+  const updateWatchSource = async (id: string, patch: { teacher?: string; enabled?: boolean }) => {
+    try {
+      const next = await window.workbench.updateFeishuReplayWatchSource({ id, ...patch });
+      setWatchState(next);
+    } catch (error) {
+      notify({ kind: "error", text: error instanceof Error ? error.message : String(error) });
+    }
+  };
+  const removeWatchSource = async (id: string) => {
+    try {
+      const next = await window.workbench.removeFeishuReplayWatchSource(id);
+      setWatchState(next);
+      notify({ kind: "info", text: "已移除该飞书回放表" });
+    } catch (error) {
+      notify({ kind: "error", text: error instanceof Error ? error.message : String(error) });
+    }
+  };
   const disconnectFeishu = async () => {
     try {
       setFeishuStatus(await window.workbench.disconnectFeishu());
       notify({ kind: "info", text: "已断开飞书授权；本地业务数据没有删除" });
-    } catch (error) {
-      notify({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-  const testFeishuFolder = async () => {
-    try {
-      const saved = await window.workbench.saveSettings(settings);
-      setSettings(saved);
-      const result = await window.workbench.testFeishuUpdateFolder();
-      const updated = await window.workbench.saveSettings({
-        ...saved,
-        feishuUpdateFolderToken: result.folderToken,
-      });
-      setSettings(updated);
-      setFeishuStatus(await window.workbench.getFeishuStatus());
-      notify({ kind: "success", text: "飞书更新文件夹已验证，可以用于发布和检查更新" });
     } catch (error) {
       notify({
         kind: "error",
@@ -3872,12 +4181,27 @@ function SettingsView({
       setTestingModel(false);
     }
   };
+  const openReleasePage = async (url?: string) => {
+    if (!url) return;
+    try {
+      await window.workbench.openExternalUrl(url);
+    } catch (error) {
+      notify({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
   const installUpdate = async () => {
     const request = updateInstallRequest(updateInfo);
     if (!request || installingUpdate) return;
     setInstallingUpdate(true);
+    setDownloadProgress(null);
     try {
       await window.workbench.installUpdate(request);
+      if (updateInfo?.installHint) {
+        notify({ kind: "info", text: updateInfo.installHint });
+      }
     } catch (error) {
       notify({
         kind: "error",
@@ -3885,57 +4209,30 @@ function SettingsView({
       });
     } finally {
       setInstallingUpdate(false);
-    }
-  };
-  const publishUpdate = async () => {
-    try {
-      // Persist the selected Feishu directory before opening the publish
-      // confirmation, so a just-selected path cannot be missed.
-      const saved = await window.workbench.saveSettings(settings);
-      setSettings(saved);
-      const result: UpdatePublishResult = await window.workbench.publishUpdate(
-        releaseNotes,
-      );
-      const warning = result.warnings.length
-        ? `；提醒：${result.warnings.join("；")}`
-        : "";
-      notify({
-        kind: "success",
-        text: result.source === "feishu"
-          ? `已发布到飞书云盘：${result.version}（${result.files.length} 个文件${warning}）`
-          : `已写入本地同步目录：${result.version}（${result.files.length} 个文件${warning}）`,
-      });
-      setReleaseNotes("");
-    } catch (error) {
-      const text = error instanceof Error ? error.message : String(error);
-      notify({
-        kind: text.includes("已取消") ? "info" : "error",
-        text,
-      });
+      setDownloadProgress(null);
     }
   };
   return (
-    <div className="page settings-page">
-      <header className="page-header">
+    <div className="page settings-page crystal-page">
+      <header className="page-header crystal-page-header">
         <div>
           <span className="eyebrow">LOCAL SETTINGS</span>
           <h1>本地设置</h1>
-          <p>密钥与视频都留在这台电脑；备份中不会包含 API Key。</p>
+          <p>所有密钥、逐字稿与老师规则均仅保存在当前电脑；数据库备份不包含 API Key。</p>
         </div>
         <button className="button primary" onClick={() => void save()}>
           保存设置
         </button>
       </header>
       <div className="settings-grid">
-        <section className="panel settings-card">
+        <section className="panel settings-card crystal-card">
           <div className="settings-icon">
             <Icon name="spark" />
           </div>
           <div className="settings-content">
-            <h2>DeepSeek</h2>
+            <h2>1. 大模型连接（DeepSeek）</h2>
             <p>
-              用于话题识别、候选排序和抖音发布文案。当前接口接收逐字稿与账号资料，
-              不会直接读取本机视频画面。
+              用于直播回放的话题筛选、原文复审与文字初稿生成，支持自由切换模型或兼容接口。
             </p>
             <Field
               label={`API Key ${settings.hasApiKey ? "· 已配置" : "· 未配置"}`}
@@ -3961,10 +4258,13 @@ function SettingsView({
                   }
                 />
               </Field>
-              <Field label="模型（固定）" hint="内容筛选固定使用 DeepSeek V4.1 Flash">
+              <Field label="模型名称（可自定义）" hint="默认 deepseek-flash，可按需修改">
                 <input
                   value={settings.deepseekModel}
-                  readOnly
+                  onChange={(e) =>
+                    setSettings({ ...settings, deepseekModel: e.target.value })
+                  }
+                  placeholder="deepseek-flash"
                 />
               </Field>
             </div>
@@ -3977,49 +4277,22 @@ function SettingsView({
                 {testingModel ? "测试中…" : "测试 API 连接"}
               </button>
               <small className="settings-note">
-                内容筛选固定请求 V4.1 Flash；点击测试会验证当前 Key 和 API 地址。
+                点击测试可立即验证当前 Key、API 地址与模型是否连通。
               </small>
             </div>
           </div>
         </section>
-        <section className="panel settings-card">
+        <section className="panel settings-card crystal-card">
           <div className="settings-icon">
             <Icon name="folder" />
           </div>
           <div className="settings-content">
-            <h2>文件与飞书同步</h2>
+            <h2>2. 飞书文档与回放表授权</h2>
             <p>
-              原片在本地保留 {settings.retentionDays}{" "}
-              天；业务数据库仍只保存在这台电脑。
+              授权后可一键导出文字稿到飞书文档、自动读取飞书直播回放表开切，并直接读取飞书妙记与外部复盘文档。
             </p>
-            <Field label="本地工作目录">
-              <div className="input-action">
-                <input value={settings.workspacePath} readOnly />
-                <button onClick={() => void chooseDir("workspacePath")}>
-                  选择
-                </button>
-              </div>
-            </Field>
-            <Field
-              label="本地同步目录（旧版，可选）"
-              hint="仅兼容旧版本地同步/备份；新的飞书云端更新不需要选择 Windows 文件夹。"
-            >
-              <div className="input-action">
-                <input
-                  value={settings.feishuSyncPath}
-                  readOnly
-                  placeholder="尚未选择"
-                />
-                <button onClick={() => void chooseDir("feishuSyncPath")}>
-                  选择
-                </button>
-              </div>
-            </Field>
-            <div className="settings-subsection">
-              <h3>飞书授权与云端能力</h3>
-              <p>授权后可读取素材、导出标注稿或发布软件更新。模型选片会按设置发送逐字稿及相关文字上下文。</p>
-              <small className="settings-note">要读取飞书妙记，请在飞书自建应用中开通用户权限：妙记基础读取（minutes:minutes.basic:read）、妙记媒体导出（minutes:minutes.media:export）和妙记逐字稿导出（minutes:minutes.transcript:export）；不要开通旧版 minutes:minute:download；权限变更后请断开并重新连接授权。</small>
-              <Field label="飞书自建应用 App ID" hint="在飞书开放平台的“凭证与基础信息”中获取。">
+            <div className="form-grid two">
+              <Field label="飞书应用 App ID">
                 <input
                   value={settings.feishuAppId}
                   onChange={(event) =>
@@ -4028,10 +4301,7 @@ function SettingsView({
                   placeholder="cli_..."
                 />
               </Field>
-              <Field
-                label="飞书自建应用 App Secret"
-                hint="只保存在本机系统加密存储中，不会写入业务数据库或发布包。"
-              >
+              <Field label="飞书应用 App Secret">
                 <input
                   type="password"
                   value={feishuAppSecret}
@@ -4039,103 +4309,246 @@ function SettingsView({
                   placeholder="留空则保持已保存的 Secret"
                 />
               </Field>
-              <div className="post-approval">
-                <button className="button secondary" onClick={() => void connectFeishu()}>
-                  连接并授权飞书
-                </button>
-                {feishuStatus?.connected ? (
-                  <button className="button ghost" onClick={() => void disconnectFeishu()}>
-                    断开授权
-                  </button>
-                ) : null}
-              </div>
-              {feishuStatus ? (
-                <small className="settings-note">{feishuStatus.message}</small>
-              ) : null}
-              <Field
-                label="更新文件夹链接或 token"
-                hint="这里只用于软件版本更新；导入素材时不需要把视频和逐字稿放进这里。"
-              >
-                <input
-                  value={settings.feishuUpdateFolderToken}
-                  onChange={(event) =>
-                    setSettings({ ...settings, feishuUpdateFolderToken: event.target.value })
-                  }
-                  placeholder="https://feishu.cn/drive/folder/..."
-                />
-              </Field>
-              <button
-                className="button secondary"
-                disabled={!feishuStatus?.connected}
-                onClick={() => void testFeishuFolder()}
-              >
-                验证更新文件夹
+            </div>
+            <div className="post-approval">
+              <button className="button secondary" onClick={() => void connectFeishu()}>
+                连接并授权飞书
               </button>
+              {feishuStatus?.connected ? (
+                <button className="button ghost" onClick={() => void disconnectFeishu()}>
+                  断开授权
+                </button>
+              ) : null}
             </div>
-            <Field label="原片保留天数">
-              <input
-                type="number"
-                min={7}
-                max={180}
-                value={settings.retentionDays}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    retentionDays: Number(e.target.value),
-                  })
-                }
-              />
-            </Field>
-            <button className="button secondary" onClick={() => void backup()}>
-              <Icon name="upload" />
-              立即备份数据库
-            </button>
-          </div>
-        </section>
-        <section className="panel settings-card full">
-          <div className="settings-icon">
-            <Icon name="settings" />
-          </div>
-          <div className="settings-content">
-            <h2>媒体引擎</h2>
-            <p>安装包默认内置 FFmpeg；只有在排查兼容问题时才需要修改。</p>
-            <div className="form-grid two">
-              <Field label="FFmpeg">
-                <div className="input-action">
-                  <input value={settings.ffmpegPath} readOnly />
-                  <button onClick={() => void chooseBinary("ffmpegPath")}>
-                    更换
+            {feishuStatus ? (
+              <small className="settings-note">{feishuStatus.message}</small>
+            ) : null}
+            <details className="feishu-watch-section">
+              <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                导出联动表格（排期：{bitableTargets?.schedule.tableName ?? "默认排期表"}
+                {bitableTargets?.schedule.isDefault ? " · 默认" : " · 已自定义"}
+                {" / "}
+                表现明细：{bitableTargets?.performance.tableName ?? "默认表现表"}
+                {bitableTargets?.performance.isDefault ? " · 默认" : ""}）
+              </summary>
+              <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 10 }}>
+                <small className="settings-note">
+                  以后如需更换表格，直接粘贴飞书多维表格或知识库表格链接即可。导出写入时会自动检查并按统一标准补齐缺失列、原地更新同切片行，不会把表写乱。留空则沿用当前绑定。
+                </small>
+                <div className="form-grid">
+                  <Field label="切片排期表链接（留空保持默认）">
+                    <input
+                      value={scheduleTableUrl}
+                      disabled={bitableBusy}
+                      onChange={(event) => setScheduleTableUrl(event.target.value)}
+                      placeholder="粘贴飞书多维表格 / 知识库排期表链接（带 ?table=... 更精准）"
+                    />
+                  </Field>
+                  <Field label="双平台表现明细表链接（留空保持默认）">
+                    <input
+                      value={perfTableUrl}
+                      disabled={bitableBusy}
+                      onChange={(event) => setPerfTableUrl(event.target.value)}
+                      placeholder="粘贴飞书多维表格 / 知识库表现明细表链接"
+                    />
+                  </Field>
+                </div>
+                <div className="post-approval">
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={bitableBusy || (!scheduleTableUrl.trim() && !perfTableUrl.trim())}
+                    onClick={() => void saveBitableTargets(false)}
+                  >
+                    {bitableBusy ? "正在验证…" : "验证并保存链接"}
+                  </button>
+                  {(!bitableTargets?.schedule.isDefault || !bitableTargets?.performance.isDefault) ? (
+                    <button
+                      type="button"
+                      className="button ghost small"
+                      disabled={bitableBusy}
+                      onClick={() => void saveBitableTargets(true)}
+                    >
+                      恢复默认表格
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </details>
+            <div className="feishu-watch-section">
+              <div className="feishu-watch-head">
+                <div>
+                  <strong>自动读取飞书直播回放表并开切</strong>
+                  <small className="settings-note">
+                    自动跳过「已切片/不切片/已删除」，将「待切片/留空/切片中」且本机未切的回放按「回放备注」带入本场主题并串行开切（每 {watchState?.pollIntervalMinutes ?? 5} 分钟检查，开切自动改状态为「切片中，勿删」）。
+                  </small>
+                </div>
+                <div className="post-approval">
+                  <button
+                    type="button"
+                    className={`button small ${watchState?.enabled ? "primary" : "secondary"}`}
+                    onClick={() => void toggleWatchEnabled()}
+                    disabled={!watchState}
+                  >
+                    {watchState?.enabled ? "自动监听已开启" : "开启自动监听"}
+                  </button>
+                  <button
+                    type="button"
+                    className="button small secondary"
+                    onClick={() => void syncWatchNow()}
+                    disabled={watchBusy || watchState?.checking}
+                  >
+                    {watchBusy || watchState?.checking ? "检查中…" : "立即检查新回放"}
                   </button>
                 </div>
-              </Field>
-              <Field label="FFprobe">
-                <div className="input-action">
-                  <input value={settings.ffprobePath} readOnly />
-                  <button onClick={() => void chooseBinary("ffprobePath")}>
-                    更换
-                  </button>
+              </div>
+              {watchState?.sources.length ? (
+                <div className="feishu-watch-list">
+                  {watchState.sources.map((source) => (
+                    <div key={source.id} className="feishu-watch-row">
+                      <div className="feishu-watch-meta">
+                        <div className="feishu-watch-title-line">
+                          <span className="feishu-watch-name">{source.name}</span>
+                          {source.lastError ? (
+                            <span className="feishu-watch-badge error">读取异常</span>
+                          ) : !source.enabled ? (
+                            <span className="feishu-watch-badge">未启用</span>
+                          ) : source.initialized ? (
+                            <span className="feishu-watch-badge ok">
+                              监听中 · 已跳过 {source.baselineCount} 条已切/旧记录
+                            </span>
+                          ) : (
+                            <span className="feishu-watch-badge">待首次检查</span>
+                          )}
+                        </div>
+                        <small className="feishu-watch-url">{source.url}</small>
+                        {source.lastError ? (
+                          <small className="feishu-watch-error">{source.lastError}</small>
+                        ) : null}
+                      </div>
+                      <div className="feishu-watch-actions">
+                        <input
+                          className="feishu-watch-teacher"
+                          defaultValue={source.teacher ?? ""}
+                          key={`${source.id}:${source.teacher ?? ""}`}
+                          placeholder="自动识别老师"
+                          onBlur={(event) => {
+                            const nextTeacher = event.target.value.trim();
+                            if (nextTeacher !== (source.teacher ?? "")) {
+                              void updateWatchSource(source.id, { teacher: nextTeacher });
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="button small secondary"
+                          disabled={watchBusy}
+                          onClick={() => void importLatestWatchSource(source.id)}
+                        >
+                          试切最新 1 条
+                        </button>
+                        <button
+                          type="button"
+                          className={`button small ${source.enabled ? "ghost" : "primary"}`}
+                          onClick={() => void updateWatchSource(source.id, { enabled: !source.enabled })}
+                        >
+                          {source.enabled ? "暂停" : "启用"}
+                        </button>
+                        <button
+                          type="button"
+                          className="button small ghost"
+                          onClick={() => void removeWatchSource(source.id)}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              </Field>
+              ) : (
+                <small className="settings-note">暂无监听中的飞书回放表，在下方粘贴多维表格链接即可添加。</small>
+              )}
+              <div className="feishu-watch-add">
+                <input
+                  value={newWatchUrl}
+                  onChange={(event) => setNewWatchUrl(event.target.value)}
+                  placeholder="粘贴新的飞书多维表格（/base/... 或 /wiki/...）链接"
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void addWatchSource();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="button small secondary"
+                  disabled={watchBusy || !newWatchUrl.trim()}
+                  onClick={() => void addWatchSource()}
+                >
+                  添加回放表
+                </button>
+              </div>
+              {watchState?.lastMessage ? (
+                <small className="settings-note">
+                  {watchState.lastMessage}
+                  {watchState.pendingCount > 0 ? `（队列待切 ${watchState.pendingCount} 场）` : ""}
+                </small>
+              ) : null}
             </div>
+            <details className="crystal-details">
+              <summary>管理员权限配置说明（普通使用无需关注）</summary>
+              <p className="settings-note">
+                如需首次配置飞书自建应用，请在飞书开放平台开通用户身份权限：妙记读取与逐字稿导出、云文档读写、知识库读取及多维表格读写，变更权限后断开并重新授权即可。
+              </p>
+            </details>
           </div>
         </section>
-        <section className="panel settings-card full">
+        <section className="panel settings-card full crystal-card">
           <div className="settings-icon">
             <Icon name="refresh" />
           </div>
           <div className="settings-content">
-            <h2>版本更新</h2>
+            <h2>3. 软件版本更新与本地数据</h2>
             <p>
-              {settings.feishuUpdateFolderToken
-                ? "工作台会从飞书云盘更新文件夹读取 latest.json，并按当前系统下载对应安装包。"
-                : "未配置团队更新源时，工作台会从 GitHub Releases 检查新版。"}
+              对接 GitHub Release 自动匹配 Mac / Windows 安装包；若公司网络下载较慢，可直接点「浏览器下载」。
             </p>
-            <Field label="本地更新清单路径（兼容旧版，可选）" hint="只有未配置飞书云端更新文件夹时才会使用。">
-              <input
-                value={settings.updateManifestPath ?? ""}
-                onChange={(e) => setSettings({ ...settings, updateManifestPath: e.target.value })}
-                placeholder="留空则按默认更新源检查"
-              />
+            <Field label="玻璃窗天气氛围（默认自动跟随当地天气与昼夜，也支持自定义图片）">
+              <div className="post-approval">
+                {(["auto", "sunny", "cloudy", "rainy", "night"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`button small ${weatherPref === mode ? "primary" : "secondary"}`}
+                    onClick={() => onWeatherPrefChange(mode)}
+                  >
+                    {WEATHER_PREF_LABELS[mode]}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={`button small ${weatherPref === "custom" ? "primary" : "secondary"}`}
+                  onClick={() => customBgInputRef.current?.click()}
+                >
+                  + 自定义壁纸
+                </button>
+                <input
+                  ref={customBgInputRef}
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void onCustomWallpaperFile(file);
+                    e.target.value = "";
+                  }}
+                />
+              </div>
+            </Field>
+            <Field label="本机数据与缓存目录">
+              <div className="input-action">
+                <input value={settings.workspacePath} readOnly />
+                <button onClick={() => void chooseDir("workspacePath")}>
+                  更改目录
+                </button>
+              </div>
             </Field>
             <div className="post-approval">
               <button className="button secondary" onClick={() => void checkUpdate()}>
@@ -4147,33 +4560,48 @@ function SettingsView({
                   disabled={installingUpdate}
                   onClick={() => void installUpdate()}
                 >
-                  {installingUpdate ? "正在下载更新…" : updateInfo.platform === "darwin" ? "打开更新包" : `安装 ${updateInfo.version}`}
+                  {installingUpdate
+                    ? formatDownloadProgressText(downloadProgress)
+                    : `应用内下载 ${updateInfo.version}`}
                 </button>
               )}
-            </div>
-            {updateInfo && <small className="settings-note">{updateInfo.message}{updateInfo.notes ? ` · ${updateInfo.notes}` : ""}</small>}
-            <div className="update-publish-box">
-              <Field
-                label="本次发布说明"
-                hint="程序会自动识别 release 文件夹里的最高版本安装包，并先弹窗让你确认目标目录。"
+              <button
+                className="button secondary"
+                onClick={() =>
+                  void openReleasePage(
+                    updateInfo?.releaseUrl ||
+                      "https://github.com/nihao12306/live-clip-workbench/releases/latest",
+                  )
+                }
               >
-                <textarea
-                  rows={3}
-                  value={releaseNotes}
-                  onChange={(event) => setReleaseNotes(event.target.value)}
-                  placeholder="例如：修复字幕预览不同步，并加入飞书一键发布"
-                />
-              </Field>
-              <button className="button primary" onClick={() => void publishUpdate()}>
-                <Icon name="upload" />
-                {settings.feishuUpdateFolderToken ? "生成并发布到飞书云盘" : "生成并写入本地目录"}
+                浏览器下载
               </button>
-              <small className="settings-note">
-                {settings.feishuUpdateFolderToken
-                  ? "只需在发布电脑操作一次；其他同事的工作台会从飞书云盘读取并下载对应版本。"
-                  : "当前使用旧版本地目录发布；配置飞书云端更新后可取消本地目录。"}
-              </small>
+              <button className="button secondary" onClick={() => void backup()}>
+                <Icon name="upload" size={15} />
+                立即备份数据库
+              </button>
             </div>
+            {installingUpdate && downloadProgress && (
+              <div style={{ marginTop: 10 }}>
+                <progress
+                  value={downloadProgress.percent}
+                  max={100}
+                  style={{ width: "100%", height: 10 }}
+                />
+                <small className="settings-note">
+                  {formatDownloadProgressText(downloadProgress)}
+                </small>
+              </div>
+            )}
+            {updateInfo && (
+              <small className="settings-note">
+                当前版本：{updateInfo.currentVersion} · {updateInfo.message}
+                {updateInfo.notes ? ` · ${updateInfo.notes}` : ""}
+              </small>
+            )}
+            {updateInfo?.installHint && (
+              <small className="settings-note">{updateInfo.installHint}</small>
+            )}
           </div>
         </section>
       </div>

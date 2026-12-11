@@ -294,7 +294,7 @@ describe("FeishuMinutesSourceAdapter", () => {
     const minutes = {
       getMinutesInfo: vi.fn().mockResolvedValue({
         token: "obc123",
-        title: "示例账号丙（河北）",
+        title: "锐意升学袁老师（河北）",
       }),
       downloadMinutesMedia: vi.fn(async (_token: string, destination: string) => {
         fs.writeFileSync(destination, "video");
@@ -319,7 +319,7 @@ describe("FeishuMinutesSourceAdapter", () => {
       supported: true,
       requiresFallback: false,
     });
-    expect(inspection.message).toContain("示例账号丙");
+    expect(inspection.message).toContain("锐意升学袁老师");
 
     const imported = await adapter.import(url, directory);
     expect(imported.videoPath).toMatch(/source\.mp4$/);

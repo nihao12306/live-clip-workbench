@@ -316,16 +316,16 @@ describe("recoverable task pipeline", () => {
     const db = new DatabaseService(path.join(directory, "db.sqlite"));
     await db.initialize();
     const account = db.saveAccount({
-      name: "示例账号甲",
+      name: "曾老师",
       minClipSeconds: 30,
       maxClipSeconds: 300,
-      selectionPrinciples: "升学决策选题预设",
+      selectionPrinciples: "广东高考升学类短视频",
     });
     const videoPath = path.join(directory, "video.mp4");
     const transcriptPath = path.join(directory, "transcript.srt");
     fs.writeFileSync(videoPath, "fake-video");
     const cues = [
-      [0, 12, "示例大学今年变化比较大，因为560到580分的孩子正在做选择，所以可以重点关注。"],
+      [0, 12, "汕头大学今年变化比较大，因为560到580分的孩子正在做选择，所以可以重点关注。"],
       [25, 38, "今年专业组拆得更细，人工智能、计算机和统计数学放在一起。"],
       [52, 66, "物理类专业组更友好，历史类法学和行政管理放在一起，要谨慎。"],
       [80, 94, "如果更看重城市和就业，还要把广州和汕头的位置一起比较，再决定是否填报，所以建议家长结合目标谨慎选择。"],
@@ -344,7 +344,7 @@ describe("recoverable task pipeline", () => {
     db.saveTask({
       id: "task-related-angles",
       accountId: account.id,
-      name: "示例大学相关子角度",
+      name: "汕头大学相关子角度",
       sourceType: "file",
       sourceVideoPath: videoPath,
       transcriptPath,
@@ -366,8 +366,8 @@ describe("recoverable task pipeline", () => {
     const model: ModelAdapter = {
       analyze: async (input) => [{
         topicId: "shantou",
-        title: "560至580分示例大学专业组和城市怎么选",
-        hookText: "示例大学专业组拆细了，但城市和科类仍要一起判断",
+        title: "560至580分汕头大学专业组和城市怎么选",
+        hookText: "汕头大学专业组拆细了，但城市和科类仍要一起判断",
         segmentIds: input.transcript.map((item) => item.id),
         riskFlags: [],
         internalScore: 90,

@@ -27,11 +27,8 @@ import type {
   ModelConnectionInput,
   PerformanceRecord,
   RejectionReason,
-  FeishuFolderSetupResult,
   UpdateInfo,
   UpdateInstallRequest,
-  UpdateFileChunk,
-  UpdatePublishResult,
 } from "../shared/types";
 import { DatabaseService } from "./database";
 import {
@@ -44,12 +41,19 @@ import { MediaService, resolveBundledFfmpeg } from "./media";
 import { DeepSeekModelAdapter } from "./model-adapter";
 import { SettingsService } from "./settings";
 import { SourceAdapterRegistry, TingwuSourceAdapter, providerFromUrl } from "./source-adapters";
-import { TextWorkbench } from "./text-workbench";
+import { buildTextJobNotification, TextWorkbench } from "./text-workbench";
 import { TextSources } from "./text-sources";
 import { createSourceFetch } from "./source-http";
 import { originalTextSource } from "../shared/text-selection";
 import type { TextAnalysisRange, TextJobInput } from "../shared/text-selection";
 import { TextFeishuExporter } from "./text-feishu-export";
+import {
+  DEFAULT_FEISHU_BITABLE_CONFIG,
+  FEISHU_BITABLE_TARGETS_SETTING_KEY,
+  resolveFeishuBitableTargetUrl,
+  syncExportToFeishuBitables,
+  type ResolvedBitableConfig,
+} from "./text-feishu-bitable";
 import { repairCandidateOpening, TaskProcessor } from "./task-processor";
 import { buildTopicContext } from "./topic-context";
 import { parseTranscriptFile } from "./transcript";
@@ -59,30 +63,25 @@ import { prepareCandidateSubtitleSync } from "../shared/subtitle-sync";
 import { assessSelectionPrinciples, assertSelectionPrinciples } from "./selection-principles";
 import { assessContentDensity, assertContentDensity } from "./content-density";
 import {
-  compareVersions,
-  selectUpdateInstaller,
-  selectUpdateRelease,
-  type UpdateChunk,
-  updatePlatformLabel,
-  type UpdateRelease,
-  type UpdateManifest,
-} from "../shared/update";
-import { checkGithubUpdate, downloadGithubUpdate } from "./github-update";
-import {
-  buildUpdateManifest,
-  selectReleaseArtifacts,
-} from "../shared/update-publish";
+  checkGithubUpdate,
+  downloadGithubUpdate,
+  GITHUB_RELEASES_PAGE_URL,
+} from "./github-update";
+import { migrateLegacyUserDataIfNeeded } from "./user-data-migration";
 import {
   FeishuDriveService,
-  extractFeishuFolderToken,
   isFeishuDocUrl,
-  type FeishuDriveFile,
 } from "./feishu-drive";
+import { FeishuReplayWatcher } from "./feishu-replay-watcher";
+import { TeacherRulesService } from "./teacher-rules-service";
+import type {
+  TeacherRuleProposalChange,
+  TeacherRuleSnapshot,
+} from "../shared/teacher-rules";
 
-const sourceLoginPartition = "persist:live-clip-source-login";
-const publicDataPath = path.join(app.getPath("appData"), "live-clip-workbench-community");
-fsSync.mkdirSync(publicDataPath, { recursive: true });
-app.setPath("userData", publicDataPath);
+if (process.platform === "win32") {
+  app.setAppUserModelId("cn.liveclip.workbench");
+}
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -91,6 +90,7 @@ protocol.registerSchemesAsPrivileged([
       secure: true,
       supportFetchAPI: true,
       stream: true,
+      bypassCSP: true,
     },
   },
 ]);
@@ -106,6 +106,8 @@ let sampleLearning: SampleLearningService;
 let feishu: FeishuDriveService;
 let textWorkbench: TextWorkbench;
 let textFeishuExporter: TextFeishuExporter;
+let teacherRulesService: TeacherRulesService;
+let feishuReplayWatcher: FeishuReplayWatcher;
 
 function mediaUrlToPath(url: string): string {
   // The renderer adds a revision query to force Chromium to request a newly
@@ -136,19 +138,8 @@ function mediaContentType(filePath: string): string {
 
 function localMediaResponse(request: Request): Response {
   try {
-    const requestedPath = mediaUrlToPath(request.url);
-    const candidateId = path.basename(requestedPath, ".mp4");
-    const candidate = database.getCandidate(candidateId);
-    if (!candidate?.previewPath || path.resolve(requestedPath) !== path.resolve(candidate.previewPath)) {
-      return new Response(null, { status: 404 });
-    }
-    const filePath = fsSync.realpathSync(candidate.previewPath);
-    const task = database.getTask(candidate.taskId);
-    if (!task || !isPathInside(fsSync.realpathSync(path.join(task.workDir, "previews")), filePath)) {
-      return new Response(null, { status: 404 });
-    }
+    const filePath = mediaUrlToPath(request.url);
     const stat = fsSync.statSync(filePath);
-    if (!stat.isFile()) return new Response(null, { status: 404 });
     const totalSize = stat.size;
     const baseHeaders = {
       "Accept-Ranges": "bytes",
@@ -218,19 +209,21 @@ function createWindow(): void {
     height: 960,
     minWidth: 1120,
     minHeight: 720,
-    backgroundColor: "#eef2f6",
+    backgroundColor: "#eef2f7",
     show: !smokeTest,
-    // Keep the native title bar on macOS so the window remains draggable.
-    // A hidden title bar would require an explicit app-region drag area in the renderer.
+    ...(process.platform === "darwin"
+      ? {
+          titleBarStyle: "hiddenInset" as const,
+          trafficLightPosition: { x: 16, y: 18 },
+        }
+      : {}),
     webPreferences: {
       preload: path.join(__dirname, "../preload/index.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      sandbox: false,
     },
   });
-  mainWindow.webContents.on("will-navigate", (event) => event.preventDefault());
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   if (process.env.VITE_DEV_SERVER_URL) {
     void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
   } else {
@@ -261,7 +254,7 @@ function ensureWindowsDesktopShortcut(): void {
   try {
     const shortcutPath = path.join(
       app.getPath("desktop"),
-      "直播切片工作台社区版.lnk",
+      "直播切片工作台.lnk",
     );
     shell.writeShortcutLink(shortcutPath, "replace", {
       target: process.execPath,
@@ -269,7 +262,7 @@ function ensureWindowsDesktopShortcut(): void {
       description: "直播回放智能切片工作台",
       icon: process.execPath,
       iconIndex: 0,
-      appUserModelId: "cn.liveclip.workbench.community",
+      appUserModelId: "cn.liveclip.workbench",
     });
   } catch (error) {
     // A locked-down desktop or a missing desktop folder must not prevent the
@@ -365,136 +358,8 @@ function assertCandidateSelection(
   );
 }
 
-function feishuFileTimestamp(file: FeishuDriveFile): number {
-  const raw = Number(file.modifiedTime ?? file.createdTime ?? 0);
-  return Number.isFinite(raw) ? raw : 0;
-}
-
-function newestFeishuFile(files: FeishuDriveFile[], name: string): FeishuDriveFile | undefined {
-  return files
-    .filter((file) => file.name === name)
-    .sort((left, right) => feishuFileTimestamp(right) - feishuFileTimestamp(left))[0];
-}
-
-async function readFeishuLatestManifest(folderToken: string): Promise<{
-  file: FeishuDriveFile;
-  manifest: UpdateManifest;
-} | undefined> {
-  const files = await feishu.listFiles(folderToken);
-  const manifestFiles = files
-    .filter((file) => file.name === "latest.json")
-    .sort((left, right) => feishuFileTimestamp(right) - feishuFileTimestamp(left));
-  for (const file of manifestFiles) {
-    try {
-      const manifest = JSON.parse(await feishu.readTextFile(file.token)) as UpdateManifest;
-      if (manifest.version) return { file, manifest };
-    } catch {
-      // Ignore an incomplete or malformed older manifest and try the next one.
-    }
-  }
-  return undefined;
-}
-
-async function readFeishuUpdateInfo(folderToken: string): Promise<UpdateInfo> {
-  const currentVersion = app.getVersion();
-  const platform = process.platform === "darwin" || process.platform === "win32"
-    ? process.platform
-    : undefined;
-  if (!platform) {
-    return {
-      currentVersion,
-      platform: "win32",
-      source: "feishu",
-      available: false,
-      message: `当前平台（${process.platform}）暂不支持自动更新`,
-    };
-  }
-  const platformLabel = updatePlatformLabel(platform);
-  try {
-    const latest = await readFeishuLatestManifest(folderToken);
-    if (!latest) {
-      return {
-        currentVersion,
-        platform,
-        source: "feishu",
-        available: false,
-        message: "飞书更新文件夹中还没有有效的 latest.json",
-      };
-    }
-    if (!latest.manifest.version || compareVersions(latest.manifest.version, currentVersion) <= 0) {
-      return {
-        currentVersion,
-        platform,
-        source: "feishu",
-        available: false,
-        message: `当前 ${platformLabel} 版本已是最新版本（${currentVersion}）`,
-      };
-    }
-    const selectedInstaller = selectUpdateInstaller(
-      latest.manifest,
-      platform,
-      process.arch,
-    );
-    const selectedRelease = selectUpdateRelease(latest.manifest, platform);
-    const files = await feishu.listFiles(folderToken);
-    const chunks = typeof selectedRelease === "object" ? selectedRelease.chunks : undefined;
-    if (chunks?.length) {
-      const chunkFiles: UpdateFileChunk[] = [];
-      for (const chunk of chunks) {
-        const file = newestFeishuFile(files, path.basename(chunk.fileName));
-        if (!file) continue;
-        chunkFiles.push({
-          fileName: file.name,
-          token: file.token,
-          size: chunk.size,
-          sha256: chunk.sha256,
-        });
-      }
-      const installerFileName = selectedInstaller
-        ? path.basename(selectedInstaller)
-        : undefined;
-      const complete = chunkFiles.length === chunks.length;
-      return {
-        currentVersion,
-        platform,
-        source: "feishu",
-        available: true,
-        version: latest.manifest.version,
-        installerFileName,
-        installerSize: typeof selectedRelease === "object" ? selectedRelease.size : undefined,
-        installerSha256: typeof selectedRelease === "object" ? selectedRelease.sha256 : undefined,
-        feishuFileChunks: complete ? chunkFiles : undefined,
-        notes: latest.manifest.notes,
-        message: complete
-          ? `发现 ${platformLabel} 版本 ${latest.manifest.version}（${chunks.length} 个分片），可以下载并安装更新`
-          : `发现版本 ${latest.manifest.version}，但飞书文件夹中缺少更新分片（${chunkFiles.length}/${chunks.length}）`,
-      };
-    }
-    const installer = selectedInstaller
-      ? newestFeishuFile(files, path.basename(selectedInstaller))
-      : undefined;
-    return {
-      currentVersion,
-      platform,
-      source: "feishu",
-      available: true,
-      version: latest.manifest.version,
-      feishuFileToken: installer?.token,
-      installerFileName: installer?.name ?? (selectedInstaller ? path.basename(selectedInstaller) : undefined),
-      notes: latest.manifest.notes,
-      message: installer
-        ? `发现 ${platformLabel} 版本 ${latest.manifest.version}，可以下载并安装更新`
-        : `发现版本 ${latest.manifest.version}，但飞书文件夹中未找到适用于 ${platformLabel} 的安装包`,
-    };
-  } catch (error) {
-    return {
-      currentVersion,
-      platform,
-      source: "feishu",
-      available: false,
-      message: `读取飞书更新失败：${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
+function isRunningUnderRosetta(): boolean {
+  return Boolean((app as { runningUnderARM64Translation?: boolean }).runningUnderARM64Translation);
 }
 
 async function readUpdateInfo(): Promise<UpdateInfo> {
@@ -506,204 +371,34 @@ async function readUpdateInfo(): Promise<UpdateInfo> {
     return {
       currentVersion,
       platform: "win32",
+      source: "github",
       available: false,
+      releaseUrl: GITHUB_RELEASES_PAGE_URL,
       message: `当前平台（${process.platform}）暂不支持自动更新`,
     };
   }
-  const platformLabel = updatePlatformLabel(platform);
-  const currentSettings = settings.get();
-  if (currentSettings.feishuUpdateFolderToken.trim()) {
-    const status = await feishu.getStatus();
-    if (!status.connected) {
-      return {
-        currentVersion,
-        platform,
-        source: "feishu",
-        available: false,
-        message: status.message,
-      };
-    }
-    return readFeishuUpdateInfo(currentSettings.feishuUpdateFolderToken.trim());
-  }
-  const configured = currentSettings.updateManifestPath;
-  const manifestPath = configured || (currentSettings.feishuSyncPath
-    ? path.join(currentSettings.feishuSyncPath, "直播切片工作台更新", "latest.json")
-    : "");
-  if (!manifestPath) {
-    const update = await checkGithubUpdate(currentVersion, platform, process.arch, (url, init) => net.fetch(url, init));
-    return update.info;
-  }
-  try {
-    const raw = JSON.parse(await fs.readFile(manifestPath, "utf8")) as UpdateManifest;
-    if (!raw.version || compareVersions(raw.version, currentVersion) <= 0) {
-      return {
-        currentVersion,
-        platform,
-        source: "local",
-        available: false,
-        message: `当前 ${platformLabel} 版本已是最新版本（${currentVersion}）`,
-      };
-    }
-    const selectedInstaller = selectUpdateInstaller(raw, platform, process.arch);
-    const installerPath = selectedInstaller
-      ? path.isAbsolute(selectedInstaller)
-        ? selectedInstaller
-        : path.resolve(path.dirname(manifestPath), selectedInstaller)
-      : undefined;
-    const exists = installerPath
-      ? await fs.stat(installerPath).then(() => true, () => false)
-      : false;
-    return {
-      currentVersion,
-      platform,
-      source: "local",
-      available: true,
-      version: raw.version,
-      installerPath: exists ? installerPath : undefined,
-      notes: raw.notes,
-      message: exists
-        ? `发现 ${platformLabel} 版本 ${raw.version}，可以安装更新`
-        : `发现版本 ${raw.version}，但未找到适用于 ${platformLabel} 的安装包`,
-    };
-  } catch (error) {
-    return {
-      currentVersion,
-      platform,
-      source: "local",
-      available: false,
-      message: `读取更新清单失败：${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
-}
-
-async function findDefaultReleaseDirectory(): Promise<string | undefined> {
-  const candidates = [
-    path.resolve(process.cwd(), "release"),
-    path.resolve(__dirname, "../../release"),
-    path.resolve(process.resourcesPath, "../.."),
-  ];
-  for (const candidate of candidates) {
-    try {
-      if ((await fs.stat(candidate)).isDirectory()) return candidate;
-    } catch {
-      // The release folder is optional on a user's installed copy.
-    }
-  }
-  return undefined;
-}
-
-async function chooseReleasePlan(): Promise<{
-  releaseDirectory: string;
-  plan: ReturnType<typeof selectReleaseArtifacts>;
-}> {
-  const defaultPath = await findDefaultReleaseDirectory();
-  const chooserOptions = {
-    title: "选择本次新版所在的 release 文件夹",
-    properties: ["openDirectory"] as Array<"openDirectory">,
-    ...(defaultPath ? { defaultPath } : {}),
-  };
-  const chosen = mainWindow
-    ? await dialog.showOpenDialog(mainWindow, chooserOptions)
-    : await dialog.showOpenDialog(chooserOptions);
-  if (chosen.canceled || !chosen.filePaths[0]) throw new Error("已取消发布");
-  const releaseDirectory = chosen.filePaths[0];
-  const entries = await fs.readdir(releaseDirectory, { withFileTypes: true });
-  const plan = selectReleaseArtifacts(
-    entries.filter((entry) => entry.isFile()).map((entry) => entry.name),
+  const update = await checkGithubUpdate(
+    currentVersion,
+    platform,
+    process.arch,
+    (url, init) => net.fetch(url, init),
+    { runningUnderARM64Translation: isRunningUnderRosetta() },
   );
-  return { releaseDirectory, plan };
-}
-
-const FEISHU_UPDATE_CHUNK_SIZE = 15 * 1024 * 1024;
-
-function sha256Buffer(buffer: Buffer): string {
-  return crypto.createHash("sha256").update(buffer).digest("hex");
-}
-
-async function sha256File(filePath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash("sha256");
-    const stream = fsSync.createReadStream(filePath);
-    stream.on("data", (chunk: string | Buffer) => hash.update(chunk));
-    stream.on("error", reject);
-    stream.on("end", () => resolve(hash.digest("hex")));
-  });
-}
-
-async function uploadFeishuReleaseArtifact(
-  sourcePath: string,
-  fileName: string,
-  folderToken: string,
-): Promise<{
-  release: UpdateRelease;
-  files: string[];
-  tokens: string[];
-}> {
-  const stat = await fs.stat(sourcePath);
-  if (stat.size <= FEISHU_UPDATE_CHUNK_SIZE) {
-    const token = await feishu.uploadFile(sourcePath, folderToken);
-    return { release: fileName, files: [fileName], tokens: [token] };
-  }
-
-  const chunkCount = Math.ceil(stat.size / FEISHU_UPDATE_CHUNK_SIZE);
-  const tempDirectory = path.join(
-    app.getPath("temp"),
-    `live-clip-workbench-publish-${process.pid}-${Date.now()}`,
-  );
-  await fs.mkdir(tempDirectory, { recursive: true });
-  const uploadedTokens: string[] = [];
-  const chunks: UpdateChunk[] = [];
-  const files: string[] = [];
-  const source = await fs.open(sourcePath, "r");
-  try {
-    for (let index = 0; index < chunkCount; index += 1) {
-      const size = Math.min(
-        FEISHU_UPDATE_CHUNK_SIZE,
-        stat.size - index * FEISHU_UPDATE_CHUNK_SIZE,
-      );
-      const buffer = Buffer.alloc(size);
-      const result = await source.read(buffer, 0, size, index * FEISHU_UPDATE_CHUNK_SIZE);
-      if (result.bytesRead !== size) {
-        throw new Error(`读取安装包分片失败：${fileName}（第 ${index + 1} 片）`);
-      }
-      const chunkFileName = `${fileName}.part-${String(index + 1).padStart(3, "0")}-of-${String(chunkCount).padStart(3, "0")}`;
-      const chunkPath = path.join(tempDirectory, chunkFileName);
-      await fs.writeFile(chunkPath, buffer);
-      const chunk: UpdateChunk = {
-        fileName: chunkFileName,
-        size,
-        sha256: sha256Buffer(buffer),
-      };
-      const token = await feishu.uploadFile(chunkPath, folderToken);
-      uploadedTokens.push(token);
-      chunks.push(chunk);
-      files.push(chunkFileName);
-    }
-  } catch (error) {
-    await Promise.allSettled(uploadedTokens.map((token) => feishu.deleteFile(token)));
-    throw error;
-  } finally {
-    await source.close();
-    await fs.rm(tempDirectory, { recursive: true, force: true });
-  }
-
-  return {
-    release: {
-      installerPath: fileName,
-      size: stat.size,
-      sha256: await sha256File(sourcePath),
-      chunks,
-    },
-    files,
-    tokens: uploadedTokens,
-  };
+  return update.info;
 }
 
 async function downloadGithubInstaller(assetId: number): Promise<string> {
   const platform = process.platform;
-  if (platform !== "darwin" && platform !== "win32") throw new Error("当前系统不支持安装更新");
-
-  const update = await checkGithubUpdate(app.getVersion(), platform, process.arch, (url, init) => net.fetch(url, init));
+  if (platform !== "darwin" && platform !== "win32") {
+    throw new Error("当前系统不支持自动安装更新");
+  }
+  const update = await checkGithubUpdate(
+    app.getVersion(),
+    platform,
+    process.arch,
+    (url, init) => net.fetch(url, init),
+    { runningUnderARM64Translation: isRunningUnderRosetta() },
+  );
   if (!update.download || update.info.githubAssetId !== assetId) {
     throw new Error(update.download ? "GitHub 版本已变化，请重新检查更新" : update.info.message);
   }
@@ -711,255 +406,12 @@ async function downloadGithubInstaller(assetId: number): Promise<string> {
     update.download,
     path.join(app.getPath("userData"), "updates"),
     (url, init) => net.fetch(url, init),
-  );
-}
-
-async function downloadAndAssembleFeishuUpdate(
-  chunks: UpdateFileChunk[],
-  installerFileName: string,
-  expectedSize?: number,
-  expectedSha256?: string,
-): Promise<string> {
-  const safeName = path.basename(installerFileName);
-  if (!safeName || safeName !== installerFileName) {
-    throw new Error("飞书更新文件名无效");
-  }
-  const updatesDirectory = path.join(app.getPath("userData"), "updates");
-  const temporaryDirectory = path.join(
-    app.getPath("temp"),
-    `live-clip-workbench-update-${process.pid}-${Date.now()}`,
-  );
-  const installerPath = path.join(updatesDirectory, safeName);
-  await fs.mkdir(updatesDirectory, { recursive: true });
-  await fs.mkdir(temporaryDirectory, { recursive: true });
-  try {
-    const output = await fs.open(installerPath, "w");
-    let totalSize = 0;
-    try {
-      for (const [index, chunk] of chunks.entries()) {
-        const safeChunkName = path.basename(chunk.fileName);
-        if (!safeChunkName || safeChunkName !== chunk.fileName || !chunk.token) {
-          throw new Error("飞书更新分片信息无效");
-        }
-        const chunkPath = path.join(
-          temporaryDirectory,
-          `${String(index + 1).padStart(3, "0")}-${safeChunkName}`,
-        );
-        await feishu.downloadFile(chunk.token, chunkPath);
-        const chunkStat = await fs.stat(chunkPath);
-        if (chunkStat.size !== chunk.size) {
-          throw new Error(`更新分片大小校验失败：${safeChunkName}`);
-        }
-        if (chunk.sha256 && (await sha256File(chunkPath)) !== chunk.sha256) {
-          throw new Error(`更新分片完整性校验失败：${safeChunkName}`);
-        }
-        const buffer = await fs.readFile(chunkPath);
-        await output.write(buffer);
-        totalSize += buffer.length;
+    (progress) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("updates:download-progress", progress);
       }
-    } finally {
-      await output.close();
-    }
-    if (expectedSize !== undefined && totalSize !== expectedSize) {
-      throw new Error(`更新安装包大小校验失败：期望 ${expectedSize}，实际 ${totalSize}`);
-    }
-    if (expectedSha256 && (await sha256File(installerPath)) !== expectedSha256) {
-      throw new Error("更新安装包完整性校验失败");
-    }
-    return installerPath;
-  } catch (error) {
-    await fs.rm(installerPath, { force: true });
-    throw error;
-  } finally {
-    await fs.rm(temporaryDirectory, { recursive: true, force: true });
-  }
-}
-
-async function publishUpdateToLocal(notes = ""): Promise<UpdatePublishResult> {
-  const syncRoot = settings.get().feishuSyncPath.trim();
-  if (!syncRoot) throw new Error("请先在设置中选择本地同步目录，或先连接飞书云端更新");
-  if (!(await fs.stat(syncRoot).catch(() => undefined))?.isDirectory()) {
-    throw new Error("本地同步目录不存在，请先在设置中重新选择目录");
-  }
-
-  const { releaseDirectory, plan } = await chooseReleasePlan();
-  const manifest: UpdateManifest = {
-    ...buildUpdateManifest(plan.version, notes, plan.artifacts),
-    publishedAt: new Date().toISOString(),
-  };
-  const targetDirectory = path.join(syncRoot, "直播切片工作台更新");
-  const manifestPath = path.join(targetDirectory, "latest.json");
-
-  let existingVersion = "";
-  try {
-    const existing = JSON.parse(await fs.readFile(manifestPath, "utf8")) as UpdateManifest;
-    existingVersion = existing.version ?? "";
-  } catch {
-    // A first publish, or an old/missing manifest, is allowed.
-  }
-  if (existingVersion && compareVersions(existingVersion, plan.version) >= 0) {
-    throw new Error(
-      `本地同步目录中已经是 ${existingVersion}，本次识别到 ${plan.version}；为避免误降级，已停止写入`,
-    );
-  }
-
-  const warningText = plan.warnings.length
-    ? `\n\n发布提醒：\n${plan.warnings.map((warning) => `· ${warning}`).join("\n")}`
-    : "";
-  const confirmation = mainWindow
-    ? await dialog.showMessageBox(mainWindow, {
-      type: plan.warnings.length ? "warning" : "question",
-        title: "确认写入本地同步目录",
-        message: `即将发布工作台 ${plan.version}`,
-        detail: [
-          `目标目录：${targetDirectory}`,
-          `安装包：${plan.artifacts.map((artifact) => artifact.fileName).join("、")}`,
-          `更新说明：${manifest.notes ?? "工作台版本更新"}${warningText}`,
-        ].join("\n"),
-        buttons: ["确认写入", "取消"],
-        defaultId: 0,
-        cancelId: 1,
-      })
-    : { response: 0 };
-  if (confirmation.response !== 0) throw new Error("已取消发布");
-
-  await fs.mkdir(targetDirectory, { recursive: true });
-  const copiedFiles: string[] = [];
-  for (const artifact of plan.artifacts) {
-    const sourcePath = path.join(releaseDirectory, artifact.fileName);
-    const targetPath = path.join(targetDirectory, artifact.fileName);
-    await fs.copyFile(sourcePath, targetPath);
-    const [sourceStat, targetStat] = await Promise.all([
-      fs.stat(sourcePath),
-      fs.stat(targetPath),
-    ]);
-    if (sourceStat.size !== targetStat.size) {
-      throw new Error(`文件校验失败：${artifact.fileName} 未完整写入`);
-    }
-    copiedFiles.push(artifact.fileName);
-  }
-
-  const temporaryManifestPath = path.join(
-    targetDirectory,
-    `.latest-${process.pid}-${Date.now()}.json`,
+    },
   );
-  try {
-    await fs.writeFile(
-      temporaryManifestPath,
-      `${JSON.stringify(manifest, null, 2)}\n`,
-      "utf8",
-    );
-    // Installers are copied and verified first; latest.json is written last so
-    // another workstation never sees a new version before its package exists.
-    await fs.copyFile(temporaryManifestPath, manifestPath);
-  } finally {
-    await fs.rm(temporaryManifestPath, { force: true });
-  }
-  return {
-    version: plan.version,
-    source: "local",
-    manifestPath,
-    targetDirectory,
-    files: copiedFiles,
-    warnings: plan.warnings,
-  };
-}
-
-async function publishUpdateToFeishuCloud(notes = ""): Promise<UpdatePublishResult> {
-  const folderToken = extractFeishuFolderToken(settings.get().feishuUpdateFolderToken);
-  if (!folderToken) throw new Error("请先配置飞书更新文件夹");
-  const status = await feishu.getStatus();
-  if (!status.connected) throw new Error(status.message);
-
-  const { releaseDirectory, plan } = await chooseReleasePlan();
-  const manifest: UpdateManifest = {
-    ...buildUpdateManifest(plan.version, notes, plan.artifacts),
-    publishedAt: new Date().toISOString(),
-  };
-  const existing = await readFeishuLatestManifest(folderToken);
-  const existingVersion = existing?.manifest.version ?? "";
-  if (existingVersion && compareVersions(existingVersion, plan.version) >= 0) {
-    throw new Error(
-      `飞书云端已经是 ${existingVersion}，本次识别到 ${plan.version}；为避免误降级，已停止上传`,
-    );
-  }
-
-  const warningText = plan.warnings.length
-    ? `\n\n发布提醒：\n${plan.warnings.map((warning) => `· ${warning}`).join("\n")}`
-    : "";
-  const confirmation = mainWindow
-    ? await dialog.showMessageBox(mainWindow, {
-        type: plan.warnings.length ? "warning" : "question",
-        title: "确认上传到飞书云盘",
-        message: `即将发布工作台 ${plan.version}`,
-        detail: [
-          `目标文件夹：直播切片工作台更新（${folderToken}）`,
-          `安装包：${plan.artifacts.map((artifact) => artifact.fileName).join("、")}`,
-          `更新说明：${manifest.notes ?? "工作台版本更新"}${warningText}`,
-        ].join("\n"),
-        buttons: ["确认上传", "取消"],
-        defaultId: 0,
-        cancelId: 1,
-      })
-    : { response: 0 };
-  if (confirmation.response !== 0) throw new Error("已取消发布");
-
-  const uploadedFiles: string[] = [];
-  const uploadedTokens: string[] = [];
-  const temporaryManifestPath = path.join(
-    app.getPath("temp"),
-    `live-clip-workbench-latest-${process.pid}-${Date.now()}.json`,
-  );
-  let newManifestToken = "";
-  try {
-    for (const artifact of plan.artifacts) {
-      const uploaded = await uploadFeishuReleaseArtifact(
-        path.join(releaseDirectory, artifact.fileName),
-        artifact.fileName,
-        folderToken,
-      );
-      uploadedFiles.push(...uploaded.files);
-      uploadedTokens.push(...uploaded.tokens);
-      manifest.platforms = {
-        ...manifest.platforms,
-        ...(artifact.platform === "win32"
-          ? { win32: uploaded.release }
-          : { darwin: uploaded.release }),
-      };
-    }
-    await fs.writeFile(temporaryManifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-    newManifestToken = await feishu.uploadFile(temporaryManifestPath, folderToken, "latest.json");
-    uploadedTokens.push(newManifestToken);
-  } catch (error) {
-    await Promise.allSettled(uploadedTokens.map((token) => feishu.deleteFile(token)));
-    throw error;
-  } finally {
-    await fs.rm(temporaryManifestPath, { force: true });
-  }
-
-  const warnings = [...plan.warnings];
-  if (existing?.file.token && existing.file.token !== newManifestToken) {
-    try {
-      await feishu.deleteFile(existing.file.token);
-    } catch (error) {
-      warnings.push(`旧 latest.json 清理失败：${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  return {
-    version: plan.version,
-    source: "feishu",
-    targetDirectory: folderToken,
-    manifestPath: newManifestToken,
-    files: [...uploadedFiles, "latest.json"],
-    warnings,
-  };
-}
-
-async function publishUpdate(notes = ""): Promise<UpdatePublishResult> {
-  if (settings.get().feishuUpdateFolderToken.trim()) {
-    return publishUpdateToFeishuCloud(notes);
-  }
-  return publishUpdateToLocal(notes);
 }
 
 async function createTask(input: CreateTaskInput): Promise<ClipTask> {
@@ -1078,12 +530,144 @@ function registerIpc(): void {
     if (!isFeishuDocUrl(url)) throw new Error('飞书文档链接无效');
     return shell.openExternal(url);
   });
+  const loadBitableTargetsState = (): import("../shared/types").FeishuBitableTargetsState => {
+    const stored = database.getSetting<{
+      schedule?: import("../shared/types").FeishuBitableTargetSpec;
+      performance?: import("../shared/types").FeishuBitableTargetSpec;
+    }>(FEISHU_BITABLE_TARGETS_SETTING_KEY, {});
+    const schedule = stored.schedule?.appToken && stored.schedule?.tableId
+      ? { ...stored.schedule, enabled: true, isDefault: false }
+      : {
+          appToken: DEFAULT_FEISHU_BITABLE_CONFIG.appToken,
+          tableId: DEFAULT_FEISHU_BITABLE_CONFIG.scheduleTableId,
+          tableName: DEFAULT_FEISHU_BITABLE_CONFIG.scheduleTableName,
+          enabled: true,
+          isDefault: true,
+        };
+    const performance = stored.performance?.enabled === false
+      ? {
+          appToken: DEFAULT_FEISHU_BITABLE_CONFIG.appToken,
+          tableId: DEFAULT_FEISHU_BITABLE_CONFIG.performanceTableId,
+          tableName: "已关闭联动",
+          enabled: false,
+          isDefault: false,
+        }
+      : stored.performance?.appToken && stored.performance?.tableId
+        ? { ...stored.performance, enabled: true, isDefault: false }
+        : {
+            appToken: DEFAULT_FEISHU_BITABLE_CONFIG.appToken,
+            tableId: DEFAULT_FEISHU_BITABLE_CONFIG.performanceTableId,
+            tableName: DEFAULT_FEISHU_BITABLE_CONFIG.performanceTableName,
+            enabled: true,
+            isDefault: true,
+          };
+    return { schedule, performance };
+  };
+
+  const toBitableSyncConfig = (): Partial<ResolvedBitableConfig> => {
+    const state = loadBitableTargetsState();
+    return {
+      scheduleAppToken: state.schedule.appToken,
+      scheduleTableId: state.schedule.tableId,
+      scheduleTableName: state.schedule.tableName || DEFAULT_FEISHU_BITABLE_CONFIG.scheduleTableName,
+      performanceAppToken: state.performance.appToken,
+      performanceTableId: state.performance.tableId,
+      performanceTableName: state.performance.tableName || DEFAULT_FEISHU_BITABLE_CONFIG.performanceTableName,
+      performanceEnabled: state.performance.enabled !== false,
+    };
+  };
+
+  ipcMain.handle("feishu:get-bitable-targets", () => loadBitableTargetsState());
+  ipcMain.handle(
+    "feishu:save-bitable-targets",
+    async (
+      _event,
+      input: { scheduleUrl?: string; performanceUrl?: string; disablePerformance?: boolean; reset?: boolean },
+    ) => {
+      if (input?.reset) {
+        database.setSetting(FEISHU_BITABLE_TARGETS_SETTING_KEY, {});
+        return loadBitableTargetsState();
+      }
+      const current = database.getSetting<{
+        schedule?: import("../shared/types").FeishuBitableTargetSpec;
+        performance?: import("../shared/types").FeishuBitableTargetSpec;
+      }>(FEISHU_BITABLE_TARGETS_SETTING_KEY, {});
+      const next = { ...current };
+      if (typeof input?.scheduleUrl === "string") {
+        const trimmed = input.scheduleUrl.trim();
+        if (!trimmed) {
+          delete next.schedule;
+        } else {
+          const resolved = await resolveFeishuBitableTargetUrl(feishu, trimmed, "schedule");
+          next.schedule = { ...resolved, enabled: true };
+        }
+      }
+      if (input?.disablePerformance) {
+        next.performance = {
+          appToken: DEFAULT_FEISHU_BITABLE_CONFIG.appToken,
+          tableId: DEFAULT_FEISHU_BITABLE_CONFIG.performanceTableId,
+          enabled: false,
+        };
+      } else if (typeof input?.performanceUrl === "string") {
+        const trimmed = input.performanceUrl.trim();
+        if (!trimmed) {
+          delete next.performance;
+        } else {
+          const resolved = await resolveFeishuBitableTargetUrl(feishu, trimmed, "performance");
+          next.performance = { ...resolved, enabled: true };
+        }
+      }
+      database.setSetting(FEISHU_BITABLE_TARGETS_SETTING_KEY, next);
+      return loadBitableTargetsState();
+    },
+  );
+
   ipcMain.handle("text:export", async (_event, jobId: string, clipId: string, folder: string, teacher: string) => {
     const { job, clip } = textWorkbench.get(jobId, clipId);
     const exported = structuredClone(clip);
     const result = await textFeishuExporter.export(job, exported, folder, teacher);
-    textWorkbench.recordDelivery(jobId, clipId, teacher.trim(), exported, result);
-    return result;
+    const bitableSync = await syncExportToFeishuBitables(feishu, {
+      clip: exported,
+      teacher: teacher.trim(),
+      docUrl: result.url,
+      accounts: database.listAccounts(),
+      config: toBitableSyncConfig(),
+    });
+    const combined = {
+      ...result,
+      bitableSync: {
+        scheduleSynced: bitableSync.scheduleSynced,
+        transcriptSynced: bitableSync.transcriptBackfilled > 0,
+        message: bitableSync.message,
+      },
+    };
+    textWorkbench.recordDelivery(jobId, clipId, teacher.trim(), exported, combined);
+    return combined;
+  });
+  ipcMain.handle("text:sync-bitable", async (_event, jobId: string, clipId: string) => {
+    const { job, clip } = textWorkbench.get(jobId, clipId);
+    const delivery = job.deliveries?.find(item => item.clipId === clipId);
+    const teacher = (delivery?.teacher || job.teacher || "").trim();
+    if (!teacher) throw new Error("请先填写老师姓名，再回填表现明细文字稿");
+    const bitableSync = await syncExportToFeishuBitables(feishu, {
+      clip,
+      teacher,
+      docUrl: delivery?.url,
+      accounts: database.listAccounts(),
+      config: toBitableSyncConfig(),
+    });
+    textWorkbench.recordBitableSync(
+      jobId,
+      clipId,
+      bitableSync.scheduleSynced,
+      bitableSync.message,
+      bitableSync.transcriptBackfilled,
+    );
+    return {
+      scheduleSynced: bitableSync.scheduleSynced,
+      transcriptSynced: bitableSync.transcriptBackfilled > 0,
+      message: bitableSync.message,
+    };
   });
   ipcMain.handle("accounts:list", () => database.listAccounts());
   ipcMain.handle(
@@ -1104,12 +688,66 @@ function registerIpc(): void {
   ipcMain.handle("accounts:delete", (_event, id: string) =>
     database.deleteAccount(id),
   );
+  ipcMain.handle("rules:get-global", () => teacherRulesService.getGlobalRules());
+  ipcMain.handle(
+    "rules:save-global",
+    (_event, input: { snapshot: TeacherRuleSnapshot; summary?: string }) =>
+      teacherRulesService.saveGlobalRules(input.snapshot, "manual", input.summary),
+  );
+  ipcMain.handle("rules:rollback-global", (_event, version: number) =>
+    teacherRulesService.rollbackGlobalRules(version),
+  );
+  ipcMain.handle(
+    "rules:save-teacher",
+    (_event, input: { accountId?: string; snapshot: TeacherRuleSnapshot; summary?: string }) =>
+      teacherRulesService.saveTeacherRuleProfile(input.accountId, input.snapshot, "manual", input.summary),
+  );
+  ipcMain.handle("rules:rollback-teacher", (_event, accountId: string, version: number) =>
+    teacherRulesService.rollbackTeacherRuleVersion(accountId, version),
+  );
+  ipcMain.handle("rules:list-feedbacks", (_event, targetId: string) =>
+    teacherRulesService.listFeedbackEntries(targetId),
+  );
+  ipcMain.handle("rules:toggle-feedback-muted", (_event, targetId: string, feedbackKey: string, muted: boolean) =>
+    teacherRulesService.toggleFeedbackMuted(targetId, feedbackKey, muted),
+  );
+  ipcMain.handle("rules:distill-feedback", (_event, targetId: string) =>
+    teacherRulesService.distillFeedbackProposals(targetId),
+  );
+  ipcMain.handle(
+    "rules:import-external",
+    (_event, input: { targetId: string; rawText?: string; filePath?: string; sourceLabel?: string }) =>
+      teacherRulesService.importExternalProposal(input),
+  );
+  ipcMain.handle(
+    "rules:apply-proposal",
+    (_event, input: { targetId: string; batchId: string; changes: TeacherRuleProposalChange[] }) =>
+      teacherRulesService.applyProposalBatch(input.targetId, input.batchId, input.changes),
+  );
+  ipcMain.handle("rules:dismiss-proposal", (_event, targetId: string, batchId: string) =>
+    teacherRulesService.dismissProposalBatch(targetId, batchId),
+  );
+  ipcMain.handle(
+    "rules:add-short-example",
+    (
+      _event,
+      input: {
+        teacherName: string;
+        kind: "positive" | "negative";
+        title: string;
+        hook?: string;
+        excerpt: string;
+        note?: string;
+        sourceLabel?: string;
+      },
+    ) => teacherRulesService.addShortExampleFromClip(input),
+  );
   ipcMain.handle(
     "files:select",
     async (
       _event,
       options: {
-        type: "video" | "transcript" | "media" | "binary" | "csv" | "directory";
+        type: "video" | "transcript" | "media" | "binary" | "csv" | "directory" | "document";
         multiple?: boolean;
       },
     ) => {
@@ -1125,26 +763,28 @@ function registerIpc(): void {
           ? [{ name: "视频", extensions: ["mp4", "mov", "mkv", "webm", "m4v"] }]
           : options.type === "transcript"
             ? [{ name: "逐字稿", extensions: ["srt", "vtt", "txt", "docx"] }]
-            : options.type === "csv"
-              ? [{ name: "批量任务表", extensions: ["csv"] }]
-              : options.type === "binary"
-                ? undefined
-                : [
-                    {
-                      name: "媒体与图片",
-                      extensions: [
-                        "mp4",
-                        "mov",
-                        "mkv",
-                        "mp3",
-                        "wav",
-                        "m4a",
-                        "png",
-                        "jpg",
-                        "jpeg",
-                      ],
-                    },
-                  ];
+            : options.type === "document"
+              ? [{ name: "复盘文档", extensions: ["docx", "md", "markdown", "txt", "json"] }]
+              : options.type === "csv"
+                ? [{ name: "批量任务表", extensions: ["csv"] }]
+                : options.type === "binary"
+                  ? undefined
+                  : [
+                      {
+                        name: "媒体与图片",
+                        extensions: [
+                          "mp4",
+                          "mov",
+                          "mkv",
+                          "mp3",
+                          "wav",
+                          "m4a",
+                          "png",
+                          "jpg",
+                          "jpeg",
+                        ],
+                      },
+                    ];
       const result = await dialog.showOpenDialog(mainWindow, {
         properties: options.multiple
           ? ["openFile", "multiSelections"]
@@ -1231,18 +871,14 @@ function registerIpc(): void {
   });
   ipcMain.handle("sources:login", async (_event, url: string) => {
     if (!mainWindow) return;
-    const target = new URL(url);
-    if (target.protocol !== "https:" && target.protocol !== "http:") {
-      throw new Error("仅支持 HTTP 或 HTTPS 分享链接");
-    }
     const loginWindow = new BrowserWindow({
       width: 1180,
       height: 820,
       parent: mainWindow,
       title: "登录分享平台后关闭此窗口",
-      webPreferences: { contextIsolation: true, sandbox: true, partition: sourceLoginPartition },
+      webPreferences: { contextIsolation: true, sandbox: true },
     });
-    await loginWindow.loadURL(target.href);
+    await loginWindow.loadURL(url);
   });
   ipcMain.handle("tasks:run", (_event, taskId: string) => {
     const task = database.getTask(taskId);
@@ -1512,60 +1148,79 @@ function registerIpc(): void {
     return model.testConnection(input);
   });
   ipcMain.handle("updates:check", () => readUpdateInfo());
-  ipcMain.handle("updates:publish", (_event, notes?: string) =>
-    publishUpdate(notes),
-  );
   ipcMain.handle("feishu:status", () => feishu.getStatus());
-  ipcMain.handle("feishu:connect", () => feishu.connect());
+  ipcMain.handle("feishu:connect", async () => {
+    const status = await feishu.connect();
+    if (status.connected) {
+      void feishuReplayWatcher?.syncNow({ silentWhenDisconnected: true }).catch(() => undefined);
+    }
+    return status;
+  });
+  ipcMain.handle("feishu:cancel-connect", () => {
+    feishu.cancelConnect();
+  });
   ipcMain.handle("feishu:disconnect", () => feishu.disconnect());
-  ipcMain.handle("feishu:test-folder", async (): Promise<FeishuFolderSetupResult> =>
-    feishu.testFolder(),
+  ipcMain.handle("feishu-watch:state", () => feishuReplayWatcher.getState());
+  ipcMain.handle("feishu-watch:set-enabled", (_event, enabled: boolean) =>
+    feishuReplayWatcher.setEnabled(enabled),
+  );
+  ipcMain.handle(
+    "feishu-watch:add-source",
+    (_event, input: { url: string; teacher?: string }) =>
+      feishuReplayWatcher.addSource(input),
+  );
+  ipcMain.handle(
+    "feishu-watch:update-source",
+    (_event, input: { id: string; teacher?: string; enabled?: boolean }) =>
+      feishuReplayWatcher.updateSource(input),
+  );
+  ipcMain.handle("feishu-watch:remove-source", (_event, id: string) =>
+    feishuReplayWatcher.removeSource(id),
+  );
+  ipcMain.handle("feishu-watch:sync-now", () => feishuReplayWatcher.syncNow());
+  ipcMain.handle("feishu-watch:import-latest", (_event, id: string) =>
+    feishuReplayWatcher.importLatestFromSource(id),
   );
   ipcMain.handle("updates:install", async (_event, request: UpdateInstallRequest) => {
     let installerPath = request?.installerPath?.trim() || "";
     if (request?.githubAssetId !== undefined) {
       installerPath = await downloadGithubInstaller(request.githubAssetId);
-    } else if (!installerPath && request?.feishuFileChunks?.length) {
-      const installerFileName = request.installerFileName?.trim() || "";
-      installerPath = await downloadAndAssembleFeishuUpdate(
-        request.feishuFileChunks,
-        installerFileName,
-        request.installerSize,
-        request.installerSha256,
-      );
-    } else if (!installerPath && request?.feishuFileToken) {
-      const installerFileName = request.installerFileName?.trim() || "";
-      const safeName = path.basename(installerFileName);
-      if (!safeName || safeName !== installerFileName) {
-        throw new Error("飞书更新文件名无效");
-      }
-      installerPath = path.join(
-        app.getPath("userData"),
-        "updates",
-        safeName,
-      );
-      await feishu.downloadFile(request.feishuFileToken, installerPath);
     }
     const allowed = process.platform === "win32"
       ? /\.exe$/i
       : process.platform === "darwin"
         ? /\.(?:dmg|zip)$/i
         : /\.(?:exe|dmg|zip)$/i;
-    if (!installerPath || !allowed.test(installerPath))
+    if (!installerPath || !allowed.test(installerPath)) {
       throw new Error(`当前平台不支持此更新安装包：${installerPath || "未提供路径"}`);
+    }
     await fs.access(installerPath);
     const openError = await shell.openPath(installerPath);
     if (openError) throw new Error(`打开更新安装包失败：${openError}`);
     if (process.platform === "win32") {
-      // Let the installer replace the running executable and let its
-      // runAfterFinish launch the newly installed version. The new process
-      // will also refresh the desktop shortcut to its own executable path.
-      setTimeout(() => app.quit(), 250);
+      // Flush and close SQLite handles cleanly and wait before quitting so the
+      // NSIS installer does not hit file-lock errors while replacing binaries.
+      try {
+        database?.close();
+      } catch {
+        // Ignore close errors during shutdown.
+      }
+      setTimeout(() => {
+        mainWindow?.close();
+        app.quit();
+      }, 1000);
     }
   });
   ipcMain.handle("shell:open-path", (_event, targetPath: string) =>
     shell.openPath(targetPath),
   );
+  ipcMain.handle("shell:open-external", (_event, rawUrl: string) => {
+    const trimmed = String(rawUrl || "").trim();
+    if (!/^https:\/\/[a-z0-9.-]+/i.test(trimmed)) {
+      throw new Error("仅支持打开安全的 HTTPS 链接");
+    }
+    return shell.openExternal(trimmed);
+  });
   ipcMain.handle(
     "performance:save",
     (
@@ -1673,6 +1328,16 @@ function notifyDueReminders(): void {
 
 app.whenReady().then(async () => {
   protocol.handle("local-media", (request) => localMediaResponse(request));
+  try {
+    const migration = migrateLegacyUserDataIfNeeded(app.getPath("userData"));
+    if (migration.migrated) {
+      console.info(
+        `Migrated legacy userData from ${migration.sourceDir}: ${migration.copiedFiles.join(", ")}`,
+      );
+    }
+  } catch (error) {
+    console.warn("Legacy userData migration skipped:", error);
+  }
   const binaries = resolveBundledFfmpeg();
   database = new DatabaseService(
     path.join(app.getPath("userData"), "workbench.sqlite"),
@@ -1691,7 +1356,7 @@ app.whenReady().then(async () => {
   feishu = new FeishuDriveService(settings, app.getPath("userData"), sourceRequest);
   textFeishuExporter = new TextFeishuExporter(database, feishu);
   const sourceCookies = async (url: string) => {
-    const cookies = await session.fromPartition(sourceLoginPartition).cookies.get({ url });
+    const cookies = await session.defaultSession.cookies.get({ url });
     const value = cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
     return value || undefined;
   };
@@ -1710,9 +1375,42 @@ app.whenReady().then(async () => {
     model: settings.get().deepseekModel,
   });
   model = new DeepSeekModelAdapter(modelConfig, { request: (input, init) => net.fetch(input instanceof URL ? input.href : input, init) });
-  textWorkbench = new TextWorkbench(database,
+  teacherRulesService = new TeacherRulesService(database, model, feishu);
+  teacherRulesService.seedDefaultsOnce();
+  textWorkbench = new TextWorkbench(
+    database,
     new TextSources(new TingwuSourceAdapter(sourceCookies, sourceRequest), feishu, sourceCookies, sourceRequest),
-    new DeepSeekModelAdapter(modelConfig, { request: (input, init) => net.fetch(input instanceof URL ? input.href : input, init) }));
+    new DeepSeekModelAdapter(modelConfig, { request: (input, init) => net.fetch(input instanceof URL ? input.href : input, init) }),
+    (settledJob) => {
+      const payload = buildTextJobNotification(settledJob);
+      if (payload && Notification.isSupported()) {
+        const notice = new Notification({
+          title: payload.title,
+          body: payload.body,
+        });
+        notice.on("click", () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+          } else {
+            createWindow();
+          }
+        });
+        notice.show();
+      }
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) {
+        if (process.platform === "darwin") {
+          app.dock?.bounce("informational");
+        } else if (process.platform === "win32") {
+          mainWindow.flashFrame(true);
+        }
+      }
+      feishuReplayWatcher?.drainQueue();
+    },
+  );
+  feishuReplayWatcher = new FeishuReplayWatcher(database, feishu, textWorkbench);
+  feishuReplayWatcher.start();
   processor = new TaskProcessor(database, media, model, sources);
   exporter = new ExportService(database, media, model, settings);
   repairPersistedCandidateOpenings();
@@ -1730,8 +1428,6 @@ app.whenReady().then(async () => {
   await cleanupExpiredWork();
   backupDatabaseIfConfigured();
   setInterval(backupDatabaseIfConfigured, 6 * 60 * 60 * 1000).unref();
-  notifyDueReminders();
-  setInterval(notifyDueReminders, 15 * 60 * 1000).unref();
   ensureWindowsDesktopShortcut();
   createWindow();
   app.on("activate", () => {
@@ -1740,6 +1436,7 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => {
+  feishuReplayWatcher?.stop();
   database?.close();
   if (process.platform !== "darwin") app.quit();
 });

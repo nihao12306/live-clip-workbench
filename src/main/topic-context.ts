@@ -1,4 +1,3 @@
-import { usesAdmissionsReviewPreset } from "../shared/constants";
 import type {
   AccountProfile,
   Candidate,
@@ -7,7 +6,13 @@ import type {
   TranscriptSegment,
 } from "../shared/types";
 
-/** Builds a review window around the selected passages. */
+/**
+ * Builds a review window around the model-selected passages. The window is
+ * deliberately wider for the 曾老师 account: his answers commonly establish
+ * the score band first, then explain majors, city and employment in separate
+ * paragraphs. Those paragraphs are useful editing evidence even when the
+ * model's first pass selected only one of them.
+ */
 export function buildTopicContext(
   transcript: TranscriptSegment[],
   selected: Pick<EditSegment, "sourceStart" | "sourceEnd">[],
@@ -17,7 +22,8 @@ export function buildTopicContext(
   const ordered = [...selected].sort((left, right) => left.sourceStart - right.sourceStart);
   const first = Math.min(...ordered.map((segment) => segment.sourceStart));
   const last = Math.max(...ordered.map((segment) => segment.sourceEnd));
-  const padding = usesAdmissionsReviewPreset(account.selectionPrinciples) ? 90 : 60;
+  const isZeng = /曾老师/u.test(account.name) || /广东高考升学类短视频/u.test(account.selectionPrinciples ?? "");
+  const padding = isZeng ? 90 : 60;
   const lower = Math.max(0, first - padding);
   const upper = last + padding;
   const selectedRanges = ordered.map((segment) => ({ start: segment.sourceStart, end: segment.sourceEnd }));

@@ -79,7 +79,9 @@ describe("FFmpeg media pipeline", () => {
     expect(events.at(-1)).toEqual({ text: "第二组。", start: 2, end: 3 });
   });
 
-  it("creates a preview, rendered vertical video and cover", async () => {
+  const hasFfmpeg = spawnSync(resolveBundledFfmpeg().ffmpeg, ["-version"], { windowsHide: true }).status === 0;
+
+  it.skipIf(!hasFfmpeg)("creates a preview, rendered vertical video and cover", async () => {
     const binaries = resolveBundledFfmpeg();
     const source = path.join(directory, "source.mp4");
     const generated = spawnSync(binaries.ffmpeg, [
@@ -126,7 +128,7 @@ describe("FFmpeg media pipeline", () => {
     expect(info.duration).toBeGreaterThan(4);
   }, 120_000);
 
-  it("normalizes floating-point fade timestamps before invoking FFmpeg", async () => {
+  it.skipIf(!hasFfmpeg)("normalizes floating-point fade timestamps before invoking FFmpeg", async () => {
     const binaries = resolveBundledFfmpeg();
     const source = path.join(directory, "floating-point-source.mp4");
     const generated = spawnSync(binaries.ffmpeg, [

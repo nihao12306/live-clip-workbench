@@ -41,9 +41,10 @@ describe('完整正文行为与定稿版本', () => {
     app.confirmFinal('j', 'c', '补回条件才能支撑结论');
     let job = app.list()[0];
     expect(job.clips[0].confirmedFinal?.revision).toBe(1);
-    const context = buildTextLearning([job], job).context;
-    expect(context?.teacherExperience?.examples[0].body?.after).toHaveLength(2);
-    expect(context?.teacherExperience?.examples[0].note).toBe('补回条件才能支撑结论');
+    const learning = buildTextLearning([job], job);
+    expect(learning.summary.teachers[0].examples[0].body?.after).toHaveLength(2);
+    expect(learning.context?.teacherExperience?.examples[0].bodySummary).toContain('初稿1段→改后2段');
+    expect(learning.context?.teacherExperience?.examples[0].note).toBe('补回条件才能支撑结论');
     app.save('j', 'c', { ...job.clips[0], title: '又改标题' });
     expect(app.list()[0].clips[0].confirmedFinal?.status).toBe('outdated');
     expect(app.learningSummary().confirmedFinals).toBe(0);
@@ -73,9 +74,10 @@ describe('完整正文行为与定稿版本', () => {
       return;
     }
     const next = { ...job, id: 'next', url: job.url + '-next' };
-    const context = buildTextLearning([], next, '', retained).context;
-    expect(context?.teacherExperience?.examples[0].note).toBe('补回条件再解释案例');
-    expect(context?.teacherExperience?.examples[0].body?.after.map(part => part.id)).toEqual(['S3', 'S2']);
+    const learning = buildTextLearning([], next, '', retained);
+    expect(learning.context?.teacherExperience?.examples[0].note).toBe('补回条件再解释案例');
+    expect(learning.summary.teachers[0].examples[0].body?.after.map(part => part.id)).toEqual(['S3', 'S2']);
+    expect(learning.context?.teacherExperience?.examples[0].bodySummary).toContain('初稿1段→改后2段');
     expect(JSON.stringify(retained)).not.toContain('无关整场转写');
     expect(JSON.stringify(retained)).not.toContain(job.url);
   });
@@ -153,7 +155,7 @@ it('完整确认案例实际进入下一次文字初稿请求，模型合理调�
       promise: c.name, watchReason: '先揭示真实问题再给取舍依据', valueType: 'decision', watchValue: true, standalone: true, complete: true,
       coreQuestion: '怎样取舍', conclusion: '保留前提', reason: '理由和条件都在原文中', duplicateOf: null,
       evidence: [{ id: 'S2', quote: '案例解释为什么' }, { id: 'S3', quote: '必须保留这个条件' }] })) };
-    expect(input.editorialLearning.teacherExperience.examples[0]).toMatchObject({ note: '保留条件解释完整', body: { after: expect.any(Array) } });
+    expect(input.editorialLearning.teacherExperience.examples[0]).toMatchObject({ note: '保留条件解释完整', bodySummary: expect.stringContaining('初稿1段→改后2段') });
     return { titles: [{ text: '先看条件再看理由' }], hooks: [{ id: 'S1' }], selectedHook: 0, body: [{ id: 'S3' }, { id: 'S2' }] };
   }) };
   const { app, clip } = setup(model, source);
@@ -170,4 +172,32 @@ it('把正文提到开头不会被误记成删除这个观点', () => {
   const row = compareTextBody(clip, clip.initialEdit!, after).changes.find(c => c.id === 'S2');
   expect(row?.removed).toEqual([]);
   expect(row?.toHook).toEqual(['案例解释为什么。']);
+});
+
+it('导出兜底在用户忘记点反馈时，仍完整记录标题、跨句开头与正文三维度对比', () => {
+  const { job, clip } = setup();
+  const exportedEdit = {
+    title: '改后更直接的标题',
+    hook: { id: 'S1', ranges: [[0, 5] as [number, number]] },
+    hookPicks: [
+      { id: 'S1', ranges: [[0, 5] as [number, number]] },
+      { id: 'S2', ranges: [[0, 4] as [number, number]] },
+    ],
+    repeatHook: false,
+    body: [
+      { id: 'S3', ranges: [[0, 9] as [number, number]] },
+      { id: 'S2', ranges: [[4, 8] as [number, number]] },
+    ],
+  };
+  const exportedClip = {
+    ...clip,
+    ...exportedEdit,
+    learning: { edit: exportedEdit, teacher: '林老师', exportedAt: '2026-12-10T08:00:00Z' },
+  };
+  const learning = buildTextLearning([{ ...job, clips: [exportedClip] }]);
+  const example = learning.summary.teachers[0]?.examples[0];
+  expect(example?.title).toEqual({ before: '模型标题', after: '改后更直接的标题' });
+  expect(example?.hook).toEqual({ before: '开头问题要直接说。', after: '开头问题要案例解释' });
+  expect(example?.body?.after).toHaveLength(2);
+  expect(example?.body?.changes.some(c => c.id === 'S3' && c.added.length > 0)).toBe(true);
 });

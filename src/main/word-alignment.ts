@@ -22,21 +22,25 @@ function localWhisperRuntimes(): LocalWhisperRuntime[] {
   const configuredPython = process.env.LIVE_CLIP_PYTHON;
   const pythonCandidates = [
     configuredPython ?? "",
+    "C:\\Users\\HP\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\python\\python.exe",
+    "D:\\codex\\.media_runtime\\python\\python.exe",
     resourcePath("media-runtime", "python", "python.exe"),
   ].filter(Boolean);
   const toolsCandidates = [
     process.env.LIVE_CLIP_MEDIA_TOOLS ?? "",
+    "D:\\codex\\.media_tools",
     resourcePath("media-tools"),
   ].filter(Boolean);
   const modelCandidates = [
     process.env.LIVE_CLIP_WHISPER_MODEL ?? "",
+    "D:\\codex\\.media_models\\hub\\models--Systran--faster-whisper-base\\snapshots\\ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
     resourcePath("media-models", "faster-whisper-base"),
   ].filter((model) => model && fs.existsSync(path.join(model, "model.bin")));
   return pythonCandidates.flatMap((python) =>
     toolsCandidates.flatMap((tools) =>
       modelCandidates.map((model) => ({ python, model, tools })),
     ),
-  ).filter((candidate) => fs.existsSync(candidate.python));
+  ).filter((candidate) => fs.existsSync(candidate.python) && fs.existsSync(candidate.tools));
 }
 
 function alignmentRanges(candidate: Candidate): Array<{ start: number; end: number }> {
@@ -91,7 +95,8 @@ function runWhisper(
         env: {
           ...process.env,
           PYTHONIOENCODING: "utf-8",
-          ...(fs.existsSync(runtime.tools) ? { PYTHONPATH: runtime.tools } : {}),
+          PYTHONPATH: runtime.tools,
+          HF_HOME: process.env.LIVE_CLIP_MEDIA_MODELS ?? "D:\\codex\\.media_models",
         },
       },
     );

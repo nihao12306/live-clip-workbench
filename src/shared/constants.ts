@@ -55,9 +55,3 @@ export const DEFAULT_CROP_PRESET = {
   bottomPercent: 0.18,
   leftPercent: 0
 };
-
-export const ADMISSIONS_REVIEW_PRESET = "升学决策选题预设";
-
-export function usesAdmissionsReviewPreset(selectionPrinciples?: string): boolean {
-  return selectionPrinciples?.trim().split(/\r?\n/u, 1)[0] === ADMISSIONS_REVIEW_PRESET;
-}

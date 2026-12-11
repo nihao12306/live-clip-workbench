@@ -18,13 +18,25 @@
   </head>
   <body>
     <div id="root"></div>
-    <div id="direct-open-warning">
+    <div id="direct-open-warning" hidden>
       <div class="card">
         <div class="mark">✦</div>
         <h1>请运行桌面应用</h1>
-        <p>请在项目目录运行 npm ci 和 npm run dev。具体步骤见 README。</p>
+        <p>这里是项目源码入口，不能直接在浏览器中运行。请安装 Windows 版本，或双击项目根目录里的“启动工作台.cmd”。</p>
+        <a href="./release/live-clip-workbench-0.1.25-win-x64.exe">打开 Windows 安装包</a>
+        <small>安装后请从桌面或开始菜单启动“直播切片工作台”。</small>
       </div>
     </div>
+    <script>
+      (() => {
+        const normalizedPath = location.pathname.replace(/\\/g, "/");
+        const openedSourceDirectly = location.protocol === "file:" && !/\/dist\/index\.html$/i.test(normalizedPath);
+        if (openedSourceDirectly) {
+          document.getElementById("root").hidden = true;
+          document.getElementById("direct-open-warning").hidden = false;
+        }
+      })();
+    </script>
     <script type="module" src="/src/renderer/main.tsx"></script>
   </body>
 </html>

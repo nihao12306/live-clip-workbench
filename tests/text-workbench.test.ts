@@ -175,7 +175,8 @@ describe('场次历史', () => {
     });
     await complete('learning-other-followup', '毛老师');
     expect(model.textSelection.mock.calls.at(-1)?.[1]).toMatchObject({ editorialLearning: {
-      generalRules: expect.arrayContaining([expect.stringContaining('寒暄')]), teacherExperience: undefined,
+      generalRules: expect.arrayContaining([expect.stringContaining('寒暄')]),
+      teacherExperience: expect.objectContaining({ teacher: '毛老师', rules: [], totalReplays: 1 }),
     } });
   });
 });

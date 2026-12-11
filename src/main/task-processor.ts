@@ -1,4 +1,3 @@
-import { usesAdmissionsReviewPreset } from "../shared/constants";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -24,8 +23,10 @@ import { findPolicyMatches } from "./content-policy";
 import { reorderForOpening } from "./clip-structure";
 import { cleanSpokenSegments } from "./speech-cleanup";
 import { assessContentDensity } from "./content-density";
-import { assessSelectionPrinciples, isZengTeacherSelectionAccount } from "./selection-principles";
-import { resolveTeacherRulePack, scoreTeacherRecallBonus } from "./teacher-rule-packs";
+import {
+  assessSelectionPrinciples,
+  isZengTeacherSelectionAccount,
+} from "./selection-principles";
 import {
   SourceAdapterRegistry,
   providerFromUrl,
@@ -927,7 +928,6 @@ export class TaskProcessor {
     const byId = new Map(transcript.map((segment) => [segment.id, segment]));
     const dedupe = new Set<string>();
     const rankedCandidates: Array<{ rankingScore: number; candidate: Candidate }> = [];
-    const teacherRulePack = resolveTeacherRulePack(account.name, account);
     for (const modelCandidate of modelCandidates.sort(
       (a, b) => b.internalScore - a.internalScore,
     )) {
@@ -998,7 +998,7 @@ export class TaskProcessor {
         transcriptText,
       );
       // Local code only enforces the minimum physical floor (>=15s, non-chatter/fragment,
-      // policy bans, verbatim transcript provenance). Content density and account rubric
+      // policy bans, verbatim transcript provenance). Content density and teacher rubric
       // scores act strictly as ranking boosts instead of hard kills.
       const densityAssessment = assessContentDensity(title, hookText, transcriptText);
       if (!densityAssessment.accepted) continue;
@@ -1050,18 +1050,16 @@ export class TaskProcessor {
         },
         platformSafeAreas: account.platformSafeAreas,
       };
-      const rankingBonus =
-        Math.round(densityAssessment.score * 0.25)
-        + ((usesAdmissionsReviewPreset(account.selectionPrinciples) || isZengTeacherSelectionAccount(account))
-          ? Math.round(principleAssessment.score * 0.25)
-          : 0)
-        + scoreTeacherRecallBonus(teacherRulePack, `${title} ${hookText} ${transcriptText}`);
+      const rankingScore =
+        (modelCandidate.internalScore ?? 0)
+        + Math.min(12, Math.floor(densityAssessment.score / 5))
+        + principleAssessment.recallBonus;
       rankedCandidates.push({
-        rankingScore: modelCandidate.internalScore + rankingBonus,
+        rankingScore,
         candidate: {
           id: crypto.randomUUID(),
           taskId: task.id,
-          rank: rankedCandidates.length + 1,
+          rank: 0,
           tier: "more",
           topicId: modelCandidate.topicId,
           title,

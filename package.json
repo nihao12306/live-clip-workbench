@@ -1,6 +1,6 @@
 {
   "name": "live-clip-workbench",
-  "version": "0.1.80",
+  "version": "0.2.0",
   "private": true,
   "description": "本地直播回放智能切片桌面工作台",
   "main": "dist-electron/main/index.js",
@@ -11,6 +11,7 @@
     "build:electron": "tsc -p tsconfig.electron.json",
     "build": "npm run typecheck && npm run build:electron && npm run build:renderer",
     "dist": "npm run build && electron-builder",
+    "install:mac": "zsh tools/install-mac-local.sh",
     "test": "vitest run",
     "test:watch": "vitest"
   },
@@ -18,8 +19,6 @@
     "archiver": "^7.0.1",
     "csv-parse": "^5.6.0",
     "docx": "^9.5.1",
-    "ffmpeg-static": "^5.2.0",
-    "ffprobe-static": "^3.1.0",
     "mammoth": "^1.10.0",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
@@ -35,37 +34,33 @@
     "@vitejs/plugin-react": "^4.7.0",
     "concurrently": "^9.2.0",
     "cross-env": "^10.0.0",
-    "electron": "^45.2.3",
+    "electron": "^37.2.6",
     "electron-builder": "^26.0.12",
     "jsdom": "^26.1.0",
     "typescript": "^5.9.2",
     "vite": "^7.1.1",
-    "vitest": "^5.1.0",
+    "vitest": "^3.2.4",
     "wait-on": "^8.0.4"
   },
   "build": {
-    "appId": "cn.liveclip.workbench.community",
-    "productName": "直播切片工作台社区版",
+    "appId": "cn.liveclip.workbench",
+    "productName": "直播切片工作台",
     "asar": true,
     "asarUnpack": [
-      "node_modules/sql.js/dist/sql-wasm.wasm",
-      "node_modules/ffmpeg-static/**",
-      "node_modules/ffprobe-static/**",
-      "media-tools/**",
-      "media-models/**"
+      "node_modules/sql.js/dist/sql-wasm.wasm"
     ],
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
       "node_modules/**/*",
-      "media-tools/**/*",
-      "media-models/**/*",
       "package.json"
     ],
     "directories": {
+      "buildResources": "build",
       "output": "release"
     },
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "nsis",
@@ -77,6 +72,7 @@
       "artifactName": "live-clip-workbench-${version}-win-${arch}.${ext}"
     },
     "mac": {
+      "icon": "build/icon.icns",
       "target": [
         "dmg",
         "zip"
@@ -88,11 +84,8 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": "always",
-      "shortcutName": "直播切片工作台社区版",
+      "shortcutName": "直播切片工作台",
       "runAfterFinish": true
     }
-  },
-  "engines": {
-    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
   }
 }

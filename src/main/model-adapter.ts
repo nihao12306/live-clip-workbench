@@ -18,7 +18,6 @@ import {
   selectionPrinciplesForAccount,
   ZENG_TEACHER_VERIFIED_SAMPLE_PROFILE,
 } from "./selection-principles";
-import { usesAdmissionsReviewPreset } from "../shared/constants";
 import {
   resolveTeacherRulePack,
   THREE_ROLE_SELECTION_SPEC,
@@ -586,8 +585,8 @@ function compactText(value: string, maxChars: number): string {
 }
 
 /**
- * Replaces per-window raw 16,000-char sample transcripts with a structured
- * style profile + 2-3 curated short positive/negative examples.
+ * Decision 4 (R4 Stage C): replace per-window 16,000-char raw sample transcripts
+ * with a structured teacher style profile + 2-3 curated short positive/negative examples.
  */
 export function buildCompactSampleGuidance(
   account: Pick<AccountProfile, "name" | "selectionPrinciples" | "sampleTranscript"> & {
@@ -663,6 +662,19 @@ export function buildCompactSampleGuidance(
         summary: block,
       });
     }
+  } else if (curatedExamples.length === 0 && isZeng) {
+    curatedExamples.push(
+      {
+        kind: "positive",
+        title: "暨南大学专业组拆细与六保一取舍",
+        summary: "先锁定600-620分广东家长，点出‘保专业仍要看专业组结构’的反常识判断，再补具体专业组对比与条件化建议。",
+      },
+      {
+        kind: "positive",
+        title: "汕头大学专业组细化怎么看",
+        summary: "围绕560-580分具体人群，讲清物/史分组差异与城市取舍，不把‘拆细’简单说成全面利好。",
+      },
+    );
   }
 
   return {
@@ -988,24 +1000,21 @@ export class DeepSeekModelAdapter implements ModelAdapter {
         const system = [
           "你是教育类直播短视频编导。只返回 JSON，不解释。",
           THREE_ROLE_SELECTION_SPEC,
-          "时长策略不设一刀切硬截断：成片须至少 15 秒防止残片；曝光拉新型（reach）允许 25–60 秒短强观点；普通单问题优先 1–2.5 分钟；多校横评或合集可保留 3–5 分钟。",
+          "时长策略不设一刀切硬截断：成片须至少 15 秒防止残片；曝光拉新型（reach）允许 25–60 秒短强观点；普通单问题优先 1–2.5 分钟；多校横评或分数段合集可保留 3–5 分钟。",
           "只保留非寒暄、能脱离上下文独立理解的真实观点、故事、对比或答疑；不要求每条都同时塞满字数门槛、5 类关键词或长篇行动方案，相关维度作为排序加分参考而非一刀切杀片。",
           "如果原话本身没有站得住的核心表达，不要用标题或钩子替它编造不存在的结论；单校题标题与开头应给明确结论钩子（禁“XX怎么样/推荐”类水标题），但必须有原片依据支撑。",
-          "selectionPrinciples 与 teacherRulePack 是账号个性层参考与加分规则；账号专属词库仅用于召回与排序加分，不作硬杀门槛。",
-          ...(usesAdmissionsReviewPreset(input.account.selectionPrinciples) ? [
-            "升学决策选题优先讲清具体选择、判断依据、适用条件和行动建议，作为重点排序加分参考。",
-          ] : []),
+          "selectionPrinciples 与 teacherRulePack 是老师个性层参考与加分规则；老师专属词库仅用于召回与排序加分，不作硬杀门槛。",
           "不要返回纯寒暄、单个词、肯定/否定、称呼、追问、重复确认或只有数字的片段。",
-          "只能组合输入中同一内容簇的原话，segmentIds 必须来自输入，不得编造或跨场。同一主题下的相关论据与条件允许合并；只有明确转到另一核心话题时才拆分。",
+          "只能组合输入中同一内容簇的原话，segmentIds 必须来自输入，不得编造或跨场。同一所学校或同一个升学选择下，分数、专业组/科类、地域、就业、政策和家庭偏好属于同一内容簇，允许合并；只有明确转到另一所学校或另一核心选择时才拆分。",
           "segmentIds 必须从本次输入 segments[].id 原样复制（形如 seg-0、seg-1），禁止使用 analysis-*、原始 UUID、裸序号、时间字符串或任何输入外编号。若无法定位原话，返回 candidates:[]。",
           "只排除明确无意义且独立出现的犹豫音（如‘呃、额’）和确认属于失败重说的内容。‘然后、这个、那个、其实、就是说、所以、但是、对’等词必须结合语境判断：承担顺序、指代、转折、因果、强调或自然语气时必须保留，禁止按词表机械删除；不确定时保留。",
           "账号给出的 forbiddenTopics 和 sensitiveWords 都是硬禁用项；候选原话、标题和钩子只要命中任一项就不要返回。",
-          "账号的 sampleLearningProfile 与 curatedSampleExamples 只是历史样片和反馈的风格与正反例参考，不能复制样片原句，不能把样片内容当作本场直播内容，也不能跨场拼接；新的 segmentIds 只能来自本次输入。",
-          "内容完整性优先于时长：不要为了达到 minClipSeconds 拼接无关句子，也不要把每条候选裁成相近长度；在自然话题边界结束，允许不同话题产生明显不同的时长。",
-          "请返回本分析窗口内所有达到质量门槛的候选，不要人为凑数或人为截断；整场直播会合并多个分析窗口的结果，因此全场不设固定数量上限。全场按得分排序后前 3 条作为精选，其余所有通过质量门槛的候选作为可选。宁缺毋滥，不要返回寒暄、日期、更新、单个词或表达不完整的片段。",
+          "sampleLearningProfile 与 curatedSampleExamples 仅用于学习该老师的风格画像和正反短例，不能复制样片原句或事实，也不能跨场拼接；所有 segmentIds 只能来自本次输入。",
+          "内容完整性优先于统一时长：不要为了凑时长拼接无关句子，在自然话题边界结束，允许不同题材呈现不同时长。",
+          "请返回本分析窗口内所有值得保留的候选，不要人为凑数或人为截断；全场按综合质量与角色价值排序后前 3 条作为精选，其余作为可选。",
           "从 segmentIds 中选出最适合作为开头的一句，写入 openingSegmentId，并把它放在最前；不能改变说话人的真实立场。",
           "重点识别教育承诺、未成年人、断章取义、事实和平台风险。",
-          "可在每条中返回 principleScore（0–43）用于排序加权，不要把评分或推荐解释写进 title/hookText。",
+          "可在每条中返回 internalScore 与参考 principleScore（0–43，仅作排序参考而非硬拦截），不要把评分或解释写进 title/hookText。",
           "最终 content 只输出紧凑、合法、可直接 JSON.parse 的对象，不要在 JSON 外解释；每条候选最多 12 个 segmentIds，risk reason/context 各不超过 60 个字。不要输出任何 reasoning_content 或分析过程。",
           "返回 {candidates:[{topicId,title,hookText,segmentIds,openingSegmentId,riskFlags,internalScore,principleScore}]}。",
         ].join("\n");
@@ -1028,16 +1037,8 @@ export class DeepSeekModelAdapter implements ModelAdapter {
             sensitiveWords: input.account.sensitiveWords,
             preferenceSummary: input.account.preferenceSummary,
             selectionPrinciples: principlesDigest || undefined,
-            teacherRulePack: teacherRulePack
-              ? {
-                  packId: teacherRulePack.packId,
-                  packVersion: teacherRulePack.packVersion,
-                  audienceScope: teacherRulePack.audienceScope,
-                  recallKeywords: teacherRulePack.recallKeywords,
-                  rules: teacherRulePack.rules,
-                }
-              : undefined,
-            sampleProfiles: (input.account.sampleProfiles ?? []).slice(0, 10),
+            teacherRulePack,
+            sampleProfiles: input.account.sampleProfiles ?? [],
             sampleLearningProfile: sampleGuidance.styleProfile,
             curatedSampleExamples: sampleGuidance.curatedExamples,
             fillerWords: input.account.fillerWords ?? [],
@@ -1188,7 +1189,7 @@ export class DeepSeekModelAdapter implements ModelAdapter {
     const copyGuidance = buildCompactSampleGuidance(
       {
         name: input.accountName,
-        selectionPrinciples: input.accountContext?.selectionPrinciples,
+        selectionPrinciples: input.accountContext?.selectionPrinciples ?? "",
         sampleTranscript: input.accountContext?.sampleTranscript,
         sampleLearning: input.accountContext?.sampleLearningProfile
           ? { profile: input.accountContext.sampleLearningProfile }
@@ -1196,7 +1197,7 @@ export class DeepSeekModelAdapter implements ModelAdapter {
       },
       input.recentFeedback ?? [],
     );
-    const { sampleTranscript: _droppedSampleTranscript, ...compactAccountContext } = input.accountContext ?? {};
+    const { sampleTranscript: _droppedLongTranscript, ...compactAccountContext } = input.accountContext ?? {};
     const request = {
       ...input,
       accountContext: input.accountContext

@@ -108,7 +108,7 @@ describe('多段范围重切', () => {
     expect(find(job.id)).toEqual(original);
     expect(model.textSelection.mock.calls[callsBefore][1]).toMatchObject({ selectionLearning: {
       accountReference: { teacher, selectionPrinciples: '从报考条件切入' },
-      textExperience: { teacherExperience: { examples: [{ confirmation: '用户确认定稿 v1', note: '定稿备注' }] } },
+      textExperience: { teacherExperience: { examples: [{ confirmation: '已记住改法 v1', note: '定稿备注' }] } },
       selectionFeedback: { teacherExamples: expect.arrayContaining([expect.objectContaining({ verdict: 'bad', reason: '没有体现真实取舍' })]) },
     } });
     expect(source.readTranscript).toHaveBeenCalledTimes(1);
@@ -119,7 +119,7 @@ describe('多段范围重切', () => {
     expect(source.readTranscript).toHaveBeenCalledTimes(1);
   });
 
-  it('逐段分窗并重叠 90 秒，排除带货原话，拒绝连跨范围的候选，允许显式跨段补全', async () => {
+  it('逐段分窗并重叠 6.5 分钟，排除带货原话，拒绝连跨范围的候选，允许显式跨段补全', async () => {
     const parts = [cue(0, 1000), cue(1000, 2000), cue(1750000, 1751000), cue(1860000, 1861000),
       cue(2099000, 2221000), cue(2120000, 2160000), cue(2230000, 2231000), cue(2240000, 2241000), cue(2280000, 2281000)];
     const windows: string[][] = [];
@@ -154,7 +154,7 @@ describe('多段范围重切', () => {
     reslicing = true;
     const next = await app.reslice(job.id, [range(0, 2100000), range(2220000, 2280000)]);
     expect((await ready(next.id)).clips.map(clip => ids(clip.units))).toEqual([['S1', 'S2'], ['S1', 'S2', 'S8']]);
-    expect(windows).toEqual([['S1', 'S2', 'S3', 'S4'], ['S3', 'S4', 'S5'], ['S7', 'S8']]);
+    expect(windows).toEqual([['S1', 'S2', 'S3', 'S4', 'S5'], ['S3', 'S4', 'S5'], ['S7', 'S8']]);
     expect(model.textSelection.mock.calls.filter(([prompt]) => isAssembly(prompt))).toHaveLength(2);
     expect(model.textSelection.mock.calls.filter(([prompt]) => isScan(prompt) && prompt.includes('请修复上一份输出'))).toHaveLength(1);
   });

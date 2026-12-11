@@ -23,8 +23,13 @@ const OAUTH_SCOPES = [
   "minutes:minutes.basic:read",
   "minutes:minutes.media:export",
   "minutes:minutes.transcript:export",
+  "docx:document:create",
+  "docx:document:write_only",
+  "docx:document:readonly",
+  "wiki:wiki:readonly",
+  "bitable:app",
 ];
-const DOCX_SCOPES = ["docx:document:create", "docx:document:write_only", "docx:document:readonly", "wiki:wiki:readonly"];
+const DOCX_SCOPES = ["docx:document:create", "docx:document:write_only", "docx:document:readonly", "wiki:wiki:readonly", "bitable:app"];
 const OAUTH_TIMEOUT_MS = 5 * 60 * 1000;
 const MULTIPART_THRESHOLD = 20 * 1024 * 1024;
 const DEFAULT_BLOCK_SIZE = 4 * 1024 * 1024;
@@ -56,7 +61,7 @@ export interface FeishuDriveFile {
   createdTime?: string;
 }
 
-export type FeishuTextStyle = { bold?: boolean; underline?: boolean; background_color?: number; link?: { url: string } };
+export type FeishuTextStyle = { bold?: boolean; underline?: boolean; strikethrough?: boolean; background_color?: number; link?: { url: string } };
 type FeishuTextElement = { text_run: { content: string; text_element_style?: FeishuTextStyle } };
 export type FeishuTextBlock = { block_type: 2; text: { elements: FeishuTextElement[] } } |
   { block_type: 3; heading1: { elements: FeishuTextElement[] } } |
@@ -68,6 +73,14 @@ export function isFeishuDocUrl(value: string): boolean {
     const url = new URL(value);
     return url.protocol === "https:" && /(?:^|\.)(?:feishu\.cn|larkoffice\.com)$/i.test(url.hostname) &&
       /^\/(?:docx|wiki)\/[A-Za-z0-9_-]+\/?$/.test(url.pathname);
+  } catch { return false; }
+}
+
+export function isFeishuBitableUrl(value: string): boolean {
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === "https:" && /(?:^|\.)(?:feishu\.cn|larkoffice\.com)$/i.test(url.hostname) &&
+      /^\/(?:base|wiki)\/[A-Za-z0-9_-]+\/?$/.test(url.pathname);
   } catch { return false; }
 }
 
@@ -204,6 +217,7 @@ export function extractFeishuFolderToken(value: string): string {
 export class FeishuDriveService {
   private readonly authPath: string;
   private accessTokenRefresh?: Promise<string>;
+  private cancelPendingAuth?: () => void;
 
   constructor(
     private readonly settings: SettingsService,
@@ -276,7 +290,7 @@ export class FeishuDriveService {
     authorizeUrl.searchParams.set("client_id", appId);
     authorizeUrl.searchParams.set("response_type", "code");
     authorizeUrl.searchParams.set("redirect_uri", OAUTH_REDIRECT_URI);
-    authorizeUrl.searchParams.set("scope", (includeDocumentPermissions ? [...OAUTH_SCOPES, ...DOCX_SCOPES] : OAUTH_SCOPES).join(" "));
+    authorizeUrl.searchParams.set("scope", [...new Set(includeDocumentPermissions ? [...OAUTH_SCOPES, ...DOCX_SCOPES] : OAUTH_SCOPES)].join(" "));
     authorizeUrl.searchParams.set("state", state);
     authorizeUrl.searchParams.set("code_challenge", codeChallenge);
     authorizeUrl.searchParams.set("code_challenge_method", "S256");
@@ -391,6 +405,27 @@ export class FeishuDriveService {
     return { documentId: data.node.obj_token, url: value };
   }
 
+  async readTextDocumentRawContent(value: string): Promise<{ documentId: string; url: string; title?: string; content: string }> {
+    const { documentId, url } = await this.resolveTextDocument(value.trim());
+    const id = encodeURIComponent(documentId);
+    const [raw, meta] = await Promise.all([
+      this.requestJson<{ content?: string }>(`/docx/v1/documents/${id}/raw_content?lang=0`, {
+        signal: AbortSignal.timeout(30000),
+      }),
+      this.requestJson<{ document?: { title?: string } }>(`/docx/v1/documents/${id}`, {
+        signal: AbortSignal.timeout(15000),
+      }).catch(() => ({ document: undefined })),
+    ]);
+    const content = raw.content?.trim() ?? "";
+    if (!content) throw new Error("这篇飞书文档正文为空，无法解析规则提案");
+    return {
+      documentId,
+      url,
+      title: meta.document?.title?.trim() || undefined,
+      content,
+    };
+  }
+
   async textDocumentChildren(documentId: string): Promise<FeishuDocumentBlock[]> {
     const id = encodeURIComponent(documentId);
     const blocks: FeishuDocumentBlock[] = [];
@@ -448,6 +483,152 @@ export class FeishuDriveService {
     });
     const url = data.metas?.[0]?.url;
     return url && isFeishuDocUrl(url) ? url : undefined;
+  }
+
+  async resolveBitableUrl(value: string): Promise<{ appToken: string; tableId?: string; name?: string; url: string }> {
+    const trimmed = value.trim();
+    if (!isFeishuBitableUrl(trimmed)) {
+      throw new Error("请填写飞书多维表格（/base/...）或知识库多维表格（/wiki/...）链接");
+    }
+    const url = new URL(trimmed);
+    const [, type, token] = url.pathname.split("/");
+    const tableId = url.searchParams.get("table")?.trim() || undefined;
+    if (type === "base") {
+      const meta = await this.requestJson<{ app?: { name?: string } }>(
+        `/bitable/v1/apps/${encodeURIComponent(token)}`,
+        { signal: AbortSignal.timeout(15000) },
+      ).catch(() => ({ app: undefined }));
+      return {
+        appToken: token,
+        tableId,
+        name: meta.app?.name?.trim() || undefined,
+        url: trimmed,
+      };
+    }
+    const data = await this.requestJson<{ node?: { obj_type?: string; obj_token?: string; title?: string } }>(
+      `/wiki/v2/spaces/get_node?token=${encodeURIComponent(token)}`,
+      { signal: AbortSignal.timeout(30000) },
+    );
+    if (data.node?.obj_type !== "bitable" || !data.node.obj_token) {
+      throw new Error("这条知识库链接指向的不是多维表格，请确认复制的是回放汇总多维表格链接");
+    }
+    return {
+      appToken: data.node.obj_token,
+      tableId,
+      name: data.node.title?.trim() || undefined,
+      url: trimmed,
+    };
+  }
+
+  async listBitableTables(appToken: string): Promise<Array<{ table_id: string; name: string }>> {
+    const items: Array<{ table_id: string; name: string }> = [];
+    let pageToken = "";
+    do {
+      const query = new URLSearchParams({ page_size: "100" });
+      if (pageToken) query.set("page_token", pageToken);
+      const data = await this.requestJson<{
+        items?: Array<{ table_id: string; name: string }>;
+        has_more?: boolean;
+        page_token?: string;
+      }>(
+        `/bitable/v1/apps/${encodeURIComponent(appToken)}/tables?${query}`,
+        { signal: AbortSignal.timeout(20000) },
+      );
+      items.push(...(data.items ?? []));
+      pageToken = data.has_more && data.page_token && data.page_token !== pageToken ? data.page_token : "";
+    } while (pageToken);
+    return items;
+  }
+
+  async listBitableFields(appToken: string, tableId: string): Promise<Array<{ field_id: string; field_name: string; type: number; property?: { options?: Array<{ name: string }> } }>> {
+    const items: Array<{ field_id: string; field_name: string; type: number; property?: { options?: Array<{ name: string }> } }> = [];
+    let pageToken = "";
+    do {
+      const query = new URLSearchParams({ page_size: "100" });
+      if (pageToken) query.set("page_token", pageToken);
+      const data = await this.requestJson<{
+        items?: Array<{ field_id: string; field_name: string; type: number; property?: { options?: Array<{ name: string }> } }>;
+        has_more?: boolean;
+        page_token?: string;
+      }>(
+        `/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/fields?${query}`,
+        { signal: AbortSignal.timeout(20000) },
+      );
+      items.push(...(data.items ?? []));
+      pageToken = data.has_more && data.page_token && data.page_token !== pageToken ? data.page_token : "";
+    } while (pageToken);
+    return items;
+  }
+
+  async createBitableField(appToken: string, tableId: string, fieldName: string, type = 1): Promise<{ field_id: string; field_name: string }> {
+    const data = await this.requestJson<{ field?: { field_id: string; field_name: string } }>(
+      `/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/fields`,
+      {
+        method: "POST",
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({ field_name: fieldName, type }),
+      },
+    );
+    return data.field ?? { field_id: "", field_name: fieldName };
+  }
+
+  async updateBitableField(
+    appToken: string,
+    tableId: string,
+    fieldId: string,
+    payload: { field_name: string; type: number; property?: Record<string, unknown> },
+  ): Promise<void> {
+    await this.requestJson(
+      `/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/fields/${encodeURIComponent(fieldId)}`,
+      {
+        method: "PUT",
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  async listBitableRecords(appToken: string, tableId: string): Promise<Array<{ record_id: string; fields: Record<string, unknown> }>> {
+    const items: Array<{ record_id: string; fields: Record<string, unknown> }> = [];
+    let pageToken = "";
+    do {
+      const query = new URLSearchParams({ page_size: "500" });
+      if (pageToken) query.set("page_token", pageToken);
+      const data = await this.requestJson<{
+        items?: Array<{ record_id: string; fields: Record<string, unknown> }>;
+        has_more?: boolean;
+        page_token?: string;
+      }>(
+        `/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/records?${query}`,
+        { signal: AbortSignal.timeout(25000) },
+      );
+      items.push(...(data.items ?? []));
+      pageToken = data.has_more && data.page_token && data.page_token !== pageToken ? data.page_token : "";
+    } while (pageToken);
+    return items;
+  }
+
+  async createBitableRecord(appToken: string, tableId: string, fields: Record<string, unknown>): Promise<{ record_id: string }> {
+    const data = await this.requestJson<{ record?: { record_id: string } }>(
+      `/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/records`,
+      {
+        method: "POST",
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({ fields }),
+      },
+    );
+    return { record_id: data.record?.record_id ?? "" };
+  }
+
+  async updateBitableRecord(appToken: string, tableId: string, recordId: string, fields: Record<string, unknown>): Promise<void> {
+    await this.requestJson(
+      `/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/records/${encodeURIComponent(recordId)}`,
+      {
+        method: "PUT",
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({ fields }),
+      },
+    );
   }
 
   async getMinutesInfo(minuteToken: string): Promise<FeishuMinutesInfo> {
@@ -804,20 +985,34 @@ export class FeishuDriveService {
     return this.accessTokenRefresh;
   }
 
+  cancelConnect(): void {
+    this.cancelPendingAuth?.();
+  }
+
   private async waitForAuthorizationCode(
     authorizeUrl: string,
     expectedState: string,
   ): Promise<string> {
+    // Cancel any stale pending auth server so port 37137 is immediately freed.
+    this.cancelPendingAuth?.();
     let server: http.Server | undefined;
     let timer: NodeJS.Timeout | undefined;
     const codePromise = new Promise<string>((resolve, reject) => {
+      let settled = false;
       const finish = (error?: Error, code?: string) => {
+        if (settled) return;
+        settled = true;
         if (timer) clearTimeout(timer);
         server?.close();
+        if (this.cancelPendingAuth === cancelThis) this.cancelPendingAuth = undefined;
         if (error) reject(error);
         else if (code) resolve(code);
         else reject(new Error("飞书授权没有返回授权码"));
       };
+      const cancelThis = () => {
+        finish(new Error("已取消等待飞书授权"));
+      };
+      this.cancelPendingAuth = cancelThis;
       server = http.createServer((request, response) => {
         const requestUrl = new URL(
           request.url ?? "/",

@@ -1,31 +1,77 @@
-import { useEffect, useRef, useState } from 'react';
-import { clipTime, editRanges, formatAnalysisRanges, movedTextIds, originalMarks, parseFocusRangesInput, readingOrder, savedTopicDisposition, savedTopicQuality, textClipRoleLabels, textOf, textSourceLabels, textTopicAngleLabels, topicFeedbackStageLabels, topicVerdictLabels } from '../shared/text-selection';
-import type { TextClip, TextEdit, TextJob, TextJobInput, TextLearningSummary, TextPick, TextRange, TextUnit, TextTopicFeedback, TextTopicVerdict } from '../shared/text-selection';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  allHookPicks,
+  applyBodySelections,
+  applyHookSelection,
+  clipTime,
+  editRanges,
+  formatAnalysisRanges,
+  movedBodyIndices,
+  originalMarks,
+  parseFocusRangesInput,
+  readingOrder,
+  savedTopicDisposition,
+  savedTopicQuality,
+  selectedTimeRange,
+  splitBodySelections,
+  textOf,
+  textSourceLabels,
+  topicFeedbackStageLabels,
+  topicVerdictLabels,
+} from '../shared/text-selection';
+import type {
+  TextClip,
+  TextEdit,
+  TextJob,
+  TextJobInput,
+  TextPick,
+  TextRange,
+  TextSelectionSpan,
+  TextTopicFeedback,
+  TextTopicVerdict,
+  TextUnit,
+} from '../shared/text-selection';
 import { compareTextBody, finalVersionMatches } from '../shared/text-behavior';
 import { originalTextSource } from '../shared/text-selection';
-import type { TextFeishuExport } from '../shared/types';
+import type { AccountProfile, TextFeishuExport } from '../shared/types';
 
-function changeBody(clip: TextClip, id: string, ranges: TextRange[]): TextPick[] {
-  const index = clip.body.findIndex(pick => pick.id === id);
-  if (index >= 0) return clip.body.flatMap(pick => pick.id !== id ? [pick] : ranges.length ? [{ id, ranges }] : []);
-  if (!ranges.length) return clip.body;
-  const sourceIndex = clip.units.findIndex(unit => unit.id === id);
-  const body = [...clip.body];
-  const next = body.findIndex(pick => clip.units.findIndex(unit => unit.id === pick.id) > sourceIndex);
-  body.splice(next < 0 ? body.length : next, 0, { id, ranges });
-  return body;
-}
-
-function selectionIn(paragraph: HTMLElement): TextRange | null {
+function selectionsInContainer(container: HTMLElement, units: TextUnit[]): TextSelectionSpan[] {
   const selection = window.getSelection();
-  if (!selection?.rangeCount || selection.isCollapsed) return null;
-  const range = selection.getRangeAt(0);
-  if (!paragraph.contains(range.startContainer) || !paragraph.contains(range.endContainer)) return null;
-  const prefix = range.cloneRange();
-  prefix.selectNodeContents(paragraph);
-  prefix.setEnd(range.startContainer, range.startOffset);
-  const start = prefix.toString().length;
-  return [start, start + range.toString().length];
+  if (!selection?.rangeCount || selection.isCollapsed) return [];
+  const selRange = selection.getRangeAt(0);
+  const unitLengths = new Map(units.map(unit => [unit.id, unit.text.length]));
+  const paragraphs = container.querySelectorAll<HTMLElement>('p[data-unit-id]');
+  const results: TextSelectionSpan[] = [];
+  for (const paragraph of paragraphs) {
+    const id = paragraph.dataset.unitId;
+    const totalLength = id ? unitLengths.get(id) : undefined;
+    if (!id || !totalLength) continue;
+    if (!selRange.intersectsNode(paragraph)) continue;
+    const pRange = document.createRange();
+    pRange.selectNodeContents(paragraph);
+    const startsBefore = selRange.compareBoundaryPoints(Range.START_TO_START, pRange) <= 0;
+    const endsAfter = selRange.compareBoundaryPoints(Range.END_TO_END, pRange) >= 0;
+    let start = 0;
+    if (!startsBefore) {
+      const prefix = document.createRange();
+      prefix.selectNodeContents(paragraph);
+      prefix.setEnd(selRange.startContainer, selRange.startOffset);
+      start = prefix.toString().length;
+    }
+    let end = totalLength;
+    if (!endsAfter) {
+      const prefix = document.createRange();
+      prefix.selectNodeContents(paragraph);
+      prefix.setEnd(selRange.endContainer, selRange.endOffset);
+      end = prefix.toString().length;
+    }
+    const clampedStart = Math.max(0, Math.min(totalLength, start));
+    const clampedEnd = Math.max(0, Math.min(totalLength, end));
+    if (clampedEnd > clampedStart) {
+      results.push({ id, range: [clampedStart, clampedEnd] });
+    }
+  }
+  return results;
 }
 
 function inputTime(value: string) {
@@ -40,19 +86,36 @@ function rangeInputTime(ms: number) {
   return clipTime(ms) + (milliseconds ? `.${String(milliseconds).padStart(3, '0')}` : '');
 }
 
+function estimateSpokenLabel(charCount: number): string {
+  if (!charCount) return '0 秒';
+  const seconds = Math.max(1, Math.round(charCount / 4.2));
+  if (seconds < 60) return `约 ${seconds} 秒`;
+  const min = Math.floor(seconds / 60);
+  const rem = seconds % 60;
+  return rem ? `约 ${min} 分 ${rem} 秒` : `约 ${min} 分钟`;
+}
+
 type RangeRow = { start: string; end: string };
 const emptyRange = { start: '', end: '' };
+
+type StageMode = 'home' | 'editor';
+type EditorTab = 'transcript' | 'readout';
+type ActiveDrawer = null | 'transcript' | 'reslice' | 'audit' | 'rename';
 
 function RangeBadge({ job }: { job: TextJob }) {
   const scopeLabel = formatAnalysisRanges(job.analysisRanges);
   const focusLabel = formatAnalysisRanges(job.focusRanges);
-  return <>
-    {scopeLabel && <span className="text-range-badge">范围切片：{scopeLabel}</span>}
-    {focusLabel && <span className="text-range-badge text-focus-badge">重点关注：{focusLabel}</span>}
-  </>;
+  return (
+    <>
+      {scopeLabel && <span className="ts-mini-badge">范围：{scopeLabel}</span>}
+      {focusLabel && <span className="ts-mini-badge accent">重点：{focusLabel}</span>}
+    </>
+  );
 }
 
-function sourceLabel(job: TextJob) { return textSourceLabels[job.source ?? 'tingwu']; }
+function sourceLabel(job: TextJob) {
+  return textSourceLabels[job.source ?? 'tingwu'];
+}
 
 function pastedLink(line: string): TextJobInput {
   const markdown = line.match(/^\[([^\]]+)\]\((https:\/\/[^\s]+)\)$/i);
@@ -61,19 +124,50 @@ function pastedLink(line: string): TextJobInput {
   return named ? { name: named[1], url: named[2] } : { url: line };
 }
 
-export function TextSelectionView({ active, accounts = [] }: { active: boolean; accounts?: import('../shared/types').AccountProfile[] }) {
+export function TextSelectionView({
+  active,
+  accounts = [],
+  onAccountsChanged,
+  onStageChange,
+  weatherCaption,
+}: {
+  active: boolean;
+  accounts?: AccountProfile[];
+  onAccountsChanged?: () => Promise<void> | void;
+  onStageChange?: (stage: StageMode) => void;
+  weatherCaption?: string;
+}) {
   const [jobs, setJobs] = useState<TextJob[]>([]);
-  const [learning, setLearning] = useState<TextLearningSummary>();
+  const [stage, setStage] = useState<StageMode>('home');
+  const [homePage, setHomePage] = useState<'hero' | 'history'>('hero');
+  const [editorTab, setEditorTab] = useState<EditorTab>('transcript');
+  const [drawer, setDrawer] = useState<ActiveDrawer>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+
+  useEffect(() => {
+    onStageChange?.(stage);
+  }, [onStageChange, stage]);
+
+  useEffect(() => {
+    const shell = document.querySelector(".crystal-shell");
+    if (!shell) return;
+    shell.classList.toggle("backdrop-shifted", stage === "home" && homePage === "history");
+    return () => {
+      shell.classList.remove("backdrop-shifted");
+    };
+  }, [stage, homePage]);
+
+  // Home / import states
   const [url, setUrl] = useState('');
   const [linkNames, setLinkNames] = useState<Record<string, string>>({});
   const [linkTopics, setLinkTopics] = useState<Record<string, string>>({});
   const [linkFocusRanges, setLinkFocusRanges] = useState<Record<string, string>>({});
   const [linkTeachers, setLinkTeachers] = useState<Record<string, string>>({});
-  const [newName, setNewName] = useState<string | null>(null);
-  const [topicReason, setTopicReason] = useState('');
-  const [topicVerdict, setTopicVerdict] = useState<TextTopicVerdict | null>(null);
-  const [finalNote, setFinalNote] = useState('');
-  const [newTeacher, setNewTeacher] = useState('');
+  const [maxCandidates, setMaxCandidates] = useState<number>(6);
+  const [historyQuery, setHistoryQuery] = useState('');
+  const [teacherFilter, setTeacherFilter] = useState<string>('all');
+
+  // Job & clip editing states
   const [jobId, setJobId] = useState('');
   const [clipId, setClipId] = useState('');
   const [draft, setDraft] = useState<TextClip | null>(null);
@@ -81,13 +175,28 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [historyNotice, setHistoryNotice] = useState('');
+  const [selections, setSelections] = useState<TextSelectionSpan[]>([]);
+
+  // Rename & unified AI feedback
+  const [newName, setNewName] = useState('');
+  const [newTeacher, setNewTeacher] = useState('');
+  const [topicReason, setTopicReason] = useState('');
+  const [topicVerdict, setTopicVerdict] = useState<TextTopicVerdict | null>(null);
+  const [alsoCollectShortExample, setAlsoCollectShortExample] = useState(false);
+  const [feedbackMessage, setFeedbackMessage] = useState('');
+
+  // Feishu export states
   const [exported, setExported] = useState<TextFeishuExport | null>(null);
   const [feishuFolder, setFeishuFolder] = useState('');
   const [destinations, setDestinations] = useState<Record<string, string>>({});
   const [feishuMessage, setFeishuMessage] = useState('');
+  const [authorizingFeishu, setAuthorizingFeishu] = useState(false);
   const [teacher, setTeacher] = useState('');
   const exportDialog = useRef<HTMLDialogElement>(null);
-  const [historyQuery, setHistoryQuery] = useState('');
+  const historySectionRef = useRef<HTMLDivElement>(null);
+  const linkInputRef = useRef<HTMLTextAreaElement>(null);
+
+  // Full transcript & reslice states
   const [transcript, setTranscript] = useState<TextUnit[] | null>(null);
   const [textQuery, setTextQuery] = useState('');
   const [textPage, setTextPage] = useState(0);
@@ -96,22 +205,41 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   const [resliceRanges, setResliceRanges] = useState<RangeRow[]>([emptyRange]);
   const [activeRange, setActiveRange] = useState(0);
   const [transcriptTimeTarget, setTranscriptTimeTarget] = useState<'supplement' | 'reslice'>('supplement');
-  const [selection, setSelection] = useState<{ id: string; range: TextRange } | null>(null);
+
   const job = jobs.find(item => item.id === jobId) ?? jobs[0];
   const saved = job?.clips.find(item => item.id === clipId) ?? job?.clips[0];
   const clip = draft?.id === saved?.id ? draft : saved;
   const delivery = job?.deliveries?.find(item => item.clipId === clip?.id);
-  useEffect(() => { setTopicReason(''); setTopicVerdict(null); setFinalNote(''); }, [job?.id, clip?.id]);
-  useEffect(() => {
-    setResliceRanges(job?.analysisRanges?.length ? job.analysisRanges.map(range => ({
-      start: rangeInputTime(range.startMs), end: rangeInputTime(range.endMs),
-    })) : [emptyRange]);
-    setActiveRange(0);
-    setTranscriptTimeTarget('supplement');
-  }, [job?.id]);
   const qualityFeedback = saved && savedTopicQuality(saved);
   const dispositionFeedback = saved && savedTopicDisposition(saved);
   const comparison = clip?.initialEdit ? compareTextBody(clip, clip.initialEdit, clip) : undefined;
+
+  useEffect(() => {
+    setTopicReason('');
+    setTopicVerdict(null);
+    setAlsoCollectShortExample(false);
+    setFeedbackMessage('');
+  }, [job?.id, clip?.id]);
+
+  useEffect(() => {
+    setResliceRanges(
+      job?.analysisRanges?.length
+        ? job.analysisRanges.map(range => ({
+            start: rangeInputTime(range.startMs),
+            end: rangeInputTime(range.endMs),
+          }))
+        : [emptyRange],
+    );
+    setActiveRange(0);
+    setTranscriptTimeTarget('supplement');
+  }, [job?.id]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const close = () => setMoreMenuOpen(false);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     if (!active) return;
@@ -125,38 +253,87 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
       }
     };
     void refresh();
-    void window.workbench.getTextLearningSummary().then(result => { if (current) setLearning(result); }).catch(() => {});
-    void window.workbench.getTextExportDestinations().then(result => { if (current) setDestinations(result); }).catch(() => {});
+    void window.workbench.getTextExportDestinations().then(result => {
+      if (current) setDestinations(result);
+    }).catch(() => {});
     const timer = window.setInterval(() => void refresh(), 1600);
-    return () => { current = false; window.clearInterval(timer); };
+    return () => {
+      current = false;
+      window.clearInterval(timer);
+    };
   }, [active]);
 
-  async function perform(action: () => Promise<void>) {
+  // Locked two-page Apple spring switch between Hero and History (zero half-screen!)
+  const wheelLockRef = useRef(0);
+  const handleHomeWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (event.ctrlKey || event.metaKey) return;
+    const target = event.target as HTMLElement | null;
+    if (target && (target.tagName === 'TEXTAREA' || target.closest('.ts-command-drawer'))) return;
+    const now = Date.now();
+    if (now < wheelLockRef.current) return;
+    if (homePage === 'hero' && event.deltaY > 4 && (successful.length > 0 || recent.length > 0)) {
+      wheelLockRef.current = now + 520;
+      setHomePage('history');
+    } else if (homePage === 'history' && event.deltaY < -4) {
+      const historyEl = historySectionRef.current;
+      if (historyEl && historyEl.scrollTop <= 2) {
+        wheelLockRef.current = now + 520;
+        setHomePage('hero');
+      }
+    }
+  };
+
+  // Keyboard shortcut: Cmd/Ctrl+S to save edits in editor mode
+  useEffect(() => {
+    if (!active || stage !== 'editor') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (dirty && !busy && clip?.title.trim()) {
+          void perform(save);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  async function perform(action: () => Promise<unknown>) {
     setBusy(true);
     setError('');
-    try { await action(); }
-    catch (err) { setError(err instanceof Error ? err.message : String(err)); }
-    finally { setBusy(false); }
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function chooseJob(id: string) {
+  function chooseJob(id: string, enterEditor = true) {
     setJobId(id);
     setTopicReason('');
-    setNewName(null);
     setClipId('');
     setDraft(null);
-    setSelection(null);
+    setDirty(false);
+    setSelections([]);
     setExported(null);
     setTranscript(null);
+    setDrawer(null);
+    setMoreMenuOpen(false);
+    setEditorTab('transcript');
     setTextPage(0);
     setTextQuery('');
     setStartAt('');
     setEndAt('');
+    if (enterEditor && id) setStage('editor');
+    if (!id) setStage('home');
   }
 
-  function addJobs(next: TextJob[]) {
+  function addJobs(next: TextJob[], stayOnHome = false) {
     setJobs(previous => [...next, ...previous.filter(item => !next.some(added => added.id === item.id))]);
-    chooseJob(next[0].id);
+    if (!stayOnHome && next[0]) chooseJob(next[0].id, true);
+    else if (next[0]) setJobId(next[0].id);
   }
 
   function updateRange(row: number, field: keyof RangeRow, value: string) {
@@ -173,22 +350,22 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
     setHistoryNotice('');
     if (!await window.workbench.deleteTextJob(item.id)) return;
     setJobs(previous => previous.filter(other => other.id !== item.id));
-    if (job?.id === item.id) chooseJob('');
+    if (job?.id === item.id) chooseJob('', false);
     setHistoryNotice('已删除场次和本地记录');
-    setLearning(await window.workbench.getTextLearningSummary());
   }
 
   async function start(sources: TextJobInput[]) {
     const resolved = sources.map(input => {
       const focusRanges = parseFocusRangesInput(linkFocusRanges[input.url]);
-      return focusRanges ? { ...input, focusRanges } : input;
+      return { ...input, maxCandidates, ...(focusRanges ? { focusRanges } : {}) };
     });
-    addJobs(await window.workbench.startTextJobs(resolved));
+    addJobs(await window.workbench.startTextJobs(resolved), true);
     setUrl('');
     setLinkNames({});
     setLinkTeachers({});
     setLinkTopics({});
     setLinkFocusRanges({});
+    setHistoryNotice('已提交回放，正在后台分析筛选，可在下方实时查看进度。');
   }
 
   function change(patch: Partial<TextEdit>) {
@@ -198,33 +375,72 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
     setExported(null);
   }
 
+  function applyHook(mode: 'replace' | 'append' | 'remove', explicitSpans?: TextSelectionSpan[]) {
+    if (!clip) return;
+    const spans = explicitSpans ?? selections;
+    if (mode !== 'remove' && !spans.length) return;
+    const nextHookState = applyHookSelection(clip, spans, mode, clip.units);
+    const nextHooks = allHookPicks(nextHookState);
+    const nextRepeat = nextHooks.length ? clip.repeatHook : false;
+    let nextBody = clip.body;
+    if (!nextRepeat && nextHooks.length) {
+      nextBody = nextBody.flatMap(pick => {
+        const hookForUnit = nextHooks.find(h => h.id === pick.id);
+        if (!hookForUnit) return [pick];
+        const remaining = hookForUnit.ranges.reduce((current, range) => editRanges(current, range, false), pick.ranges);
+        return remaining.length ? [{ ...pick, ranges: remaining }] : [];
+      });
+    }
+    change({
+      hook: nextHookState.hook,
+      hookPicks: nextHookState.hookPicks,
+      repeatHook: nextRepeat,
+      body: nextBody,
+    });
+    setSelections([]);
+    window.getSelection()?.removeAllRanges();
+  }
+
   function chooseHook(hook: TextPick) {
     if (!clip) return;
-    const previous = clip.body.find(pick => pick.id === hook.id)?.ranges ?? [];
-    const ranges = hook.ranges.reduce((current, range) => editRanges(current, range, false), previous);
-    change({ hook, repeatHook: false, body: changeBody(clip, hook.id, ranges) });
+    const spans: TextSelectionSpan[] = hook.ranges.map(range => ({ id: hook.id, range }));
+    applyHook('replace', spans);
   }
 
   function setRepeat(include: boolean) {
-    if (!clip?.hook) return;
-    const hook = clip.hook;
-    const prior = clip.body.find(pick => pick.id === hook.id)?.ranges ?? [];
-    const ranges = hook.ranges.reduce((current, range) => editRanges(current, range, include), prior);
-    change({ repeatHook: include, body: changeBody(clip, hook.id, ranges) });
+    if (!clip) return;
+    const hooks = allHookPicks(clip);
+    if (!hooks.length) return;
+    let nextBody = clip.body;
+    if (include) {
+      const hookSpans: TextSelectionSpan[] = hooks.flatMap(h => h.ranges.map(range => ({ id: h.id, range })));
+      nextBody = applyBodySelections({ ...clip, repeatHook: true }, hookSpans, true).body;
+    } else {
+      nextBody = nextBody.flatMap(pick => {
+        const hookForUnit = hooks.find(h => h.id === pick.id);
+        if (!hookForUnit) return [pick];
+        const remaining = hookForUnit.ranges.reduce((current, range) => editRanges(current, range, false), pick.ranges);
+        return remaining.length ? [{ ...pick, ranges: remaining }] : [];
+      });
+    }
+    change({ repeatHook: include, body: nextBody });
   }
 
   function mark(include: boolean) {
-    if (!clip || !selection) return;
-    const { id, range } = selection;
-    const prior = clip.body.find(pick => pick.id === id)?.ranges ?? [];
-    let ranges = editRanges(prior, range, include);
-    let repeatHook = clip.repeatHook;
-    if (clip.hook?.id === id) {
-      if (repeatHook && !include && clip.hook.ranges.some(([a, b]) => a < range[1] && b > range[0])) repeatHook = false;
-      if (!repeatHook) ranges = clip.hook.ranges.reduce((current, hookRange) => editRanges(current, hookRange, false), ranges);
-    }
-    change({ body: changeBody(clip, id, ranges), repeatHook });
-    setSelection(null);
+    if (!clip || !selections.length) return;
+    const next = applyBodySelections(clip, selections, include);
+    change({ body: next.body, repeatHook: next.repeatHook });
+    setSelections([]);
+    window.getSelection()?.removeAllRanges();
+  }
+
+  function splitSelected() {
+    if (!clip || !selections.length) return;
+    const next = splitBodySelections(clip, selections);
+    change({ body: next.body, repeatHook: next.repeatHook });
+    setSelections([]);
+    window.getSelection()?.removeAllRanges();
+    setEditorTab('readout');
   }
 
   function updateSaved(next: TextClip) {
@@ -236,38 +452,27 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
   function updateTopicFeedback(next: TextClip) {
     const feedback = { topicFeedback: next.topicFeedback, topicFeedbackHistory: next.topicFeedbackHistory };
     setJobs(previous => previous.map(item => item.id === job?.id ? {
-      ...item, clips: item.clips.map(c => c.id === next.id ? { ...c, ...feedback } : c),
+      ...item,
+      clips: item.clips.map(c => c.id === next.id ? { ...c, ...feedback } : c),
     } : item));
     setDraft(previous => previous?.id === next.id ? { ...previous, ...feedback } : previous);
     setTopicVerdict(null);
     setTopicReason('');
   }
 
-  function feedbackStatus(feedback: TextTopicFeedback) {
-    const runs = jobs.flatMap(run => {
-      const receipts = run.topicFeedbackUses?.filter(use => use.feedback.some(ref =>
-        ref.jobId === job?.id && ref.clipId === saved?.id && ref.updatedAt === feedback.updatedAt)) ?? [];
-      return receipts.length ? [{ run, receipts }] : [];
+  async function save(): Promise<TextClip | undefined> {
+    if (!job || !clip) return undefined;
+    if (!dirty) return saved ?? clip;
+    const { title, hook, hookPicks, repeatHook, body } = clip;
+    const next = await window.workbench.saveTextClip(job.id, clip.id, {
+      title,
+      hook,
+      ...(hookPicks?.length ? { hookPicks } : {}),
+      repeatHook,
+      body,
     });
-    const excluded = feedback.verdict === 'duplicate' || feedback.verdict === 'deferred';
-    return <div key={feedback.verdict} className="topic-feedback-record">
-      <p><b>已保存 · {topicVerdictLabels[feedback.verdict]}</b> · {feedback.reason}</p>
-      <p className="text-status">{excluded ? '已记录处置原因，仅供人工查看。'
-        : `适用范围：${feedback.teacher || '未填老师，仅匹配同一回放'} · ${runs.length ? '已作为选题参考发给模型' : '已保存为选题参考，暂无发送记录'}`}</p>
-      {!!runs.length && <details><summary>查看反馈发送记录（{runs.length} 个生成任务）</summary>
-        <ul>{runs.map(({ run, receipts }) => <li key={run.id}>
-          <b>{run.name || sourceLabel(run)} · {run.teacher || '未填老师'}</b>
-          {' · '}{receipts.map(use => `${topicFeedbackStageLabels[use.stage]}（${new Date(use.respondedAt).toLocaleString()}）`).join('、')}
-        </li>)}</ul>
-        <p className="text-status">上面列出发送反馈并收到模型回复的阶段。因反馈跳过的候选可在对应场次的质量复审里查看。</p>
-      </details>}
-    </div>;
-  }
-
-  async function save() {
-    if (!job || !clip || !dirty) return;
-    const { title, hook, repeatHook, body } = clip;
-    updateSaved(await window.workbench.saveTextClip(job.id, clip.id, { title, hook, repeatHook, body }));
+    updateSaved(next);
+    return next;
   }
 
   function move(index: number, offset: number) {
@@ -279,386 +484,1521 @@ export function TextSelectionView({ active, accounts = [] }: { active: boolean; 
     change({ body });
   }
 
-  const moved = clip ? movedTextIds(clip) : new Set<string>();
+  async function openTranscriptDrawer() {
+    if (!job) return;
+    if (drawer === 'transcript') {
+      setDrawer(null);
+      return;
+    }
+    setDrawer('transcript');
+    if (!transcript) {
+      await perform(async () => {
+        setTranscript(await window.workbench.readTextTranscript(job.id));
+      });
+    }
+  }
+
+  const moved = clip ? movedBodyIndices(clip) : new Set<number>();
+  const activeTimeRange = clip ? selectedTimeRange(clip) : null;
   const sequence = clip ? readingOrder(clip) : [];
+  const totalChars = sequence.reduce((sum, part) => sum + part.text.length, 0);
   const running = jobs.filter(item => item.status === 'running').length;
   const hasRunningLink = (item: TextJob) => jobs.some(other => other.url === item.url && other.status === 'running');
   const resliceDisabled = busy || dirty || !job || hasRunningLink(job) || running >= 3
     || resliceRanges.some(range => !range.start.trim() || !range.end.trim());
-  const links = url.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(pastedLink)
-    .map(input => ({ ...input, name: linkNames[input.url] ?? input.name, teacher: linkTeachers[input.url], sessionTopic: linkTopics[input.url] }));
-  const teachers = [...new Set([
-    ...(learning?.teachers.map(item => item.teacher) ?? []),
-    ...accounts.map(account => account.name),
-    ...jobs.flatMap(item => item.teacher ? [item.teacher] : []),
-  ])];
+
+  const links = useMemo(
+    () =>
+      url.split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean)
+        .map(pastedLink)
+        .map(input => ({
+          ...input,
+          name: linkNames[input.url] ?? input.name,
+          teacher: linkTeachers[input.url],
+          sessionTopic: linkTopics[input.url],
+        })),
+    [linkNames, linkTeachers, linkTopics, url],
+  );
+
+  const teachers = useMemo(
+    () => [
+      ...new Set([
+        ...accounts.map(account => account.name),
+        ...jobs.flatMap(item => item.teacher ? [item.teacher] : []),
+      ]),
+    ],
+    [accounts, jobs],
+  );
+
   const recent = jobs.filter(item => item.status !== 'ready');
   const successful = jobs.filter(item => item.status === 'ready');
-  const history = successful.filter(item => [item.name, item.sessionTopic, sourceLabel(item), item.teacher, originalTextSource(item), new Date(item.createdAt).toLocaleDateString(),
-    ...item.clips.flatMap(candidate => [candidate.name, candidate.title])].some(value => value?.toLowerCase().includes(historyQuery.trim().toLowerCase())));
+  const history = successful.filter(item => {
+    if (teacherFilter !== 'all' && (item.teacher || '') !== teacherFilter) return false;
+    const q = historyQuery.trim().toLowerCase();
+    if (!q) return true;
+    return [
+      item.name,
+      item.sessionTopic,
+      sourceLabel(item),
+      item.teacher,
+      originalTextSource(item),
+      new Date(item.createdAt).toLocaleDateString(),
+      ...item.clips.flatMap(candidate => [candidate.name, candidate.title]),
+    ].some(value => value?.toLowerCase().includes(q));
+  });
+
   const filtered = (transcript ?? []).filter(unit => unit.text.includes(textQuery.trim()));
   const pageSize = 60;
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const unitFor = (pick: TextPick) => clip!.units.find(unit => unit.id === pick.id)!;
   const label = (unit: TextUnit) => `${clipTime(unit.startMs)}–${clipTime(unit.endMs, true)}`;
 
-  return <section className="text-workbench">
-    <datalist id="text-replay-teachers">{teachers.map(name => <option key={name} value={name} />)}</datalist>
-    <header className="page-header"><div><h1>文字选稿</h1><p>自动选稿单次最多生成 6 条。按时间范围重切可生成新场次，整场逐字稿中的手动补选可继续追加。</p></div></header>
-    <form className="panel text-panel text-import" onSubmit={event => { event.preventDefault(); void perform(() => start(links)); }}>
-      <div className="text-import-heading"><span className="text-eyebrow">开始选稿</span><h2>导入直播回放</h2><p>粘贴分享链接，先保存整场原文，再按内容规则筛选话题。</p></div>
-      <textarea aria-label="回放分享链接" rows={3} placeholder="粘贴通义听悟、通义千问录音转写或飞书妙记链接，每行一条" value={url} onChange={event => setUrl(event.target.value)} />
-      {links.length > 0 && links.length <= 3 && <div className="text-source-names">{links.map((input, i) => <div className="text-source-fields" key={i}><label>
-        <span>回放 {i + 1} 名称</span><input aria-label={`回放 ${i + 1} 名称`} maxLength={100}
-          placeholder="例如：10月14号毛老师直播回放链接" value={input.name ?? ''}
-          onChange={event => setLinkNames(previous => ({ ...previous, [input.url]: event.target.value }))} />
-      </label><label>
-        <span>老师</span><input aria-label={`回放 ${i + 1} 老师`} list="text-replay-teachers" maxLength={40}
-          placeholder="选填，填了会参考这位老师的经验" value={input.teacher ?? ''}
-          onChange={event => setLinkTeachers(previous => ({ ...previous, [input.url]: event.target.value }))} />
-      </label><label className="text-session-topic">
-        <span>本场重点关注话题</span><input aria-label={`回放 ${i + 1} 本场主题`} maxLength={120}
-          placeholder="选填，例如：法学/财经院校对比（优先关注，不排斥其他好题）" value={input.sessionTopic ?? ''}
-          onChange={event => setLinkTopics(previous => ({ ...previous, [input.url]: event.target.value }))} />
-      </label><label className="text-session-topic">
-        <span>重点时间段（加权引导）</span><input aria-label={`回放 ${i + 1} 重点时间段`} maxLength={120}
-          placeholder="选填，例如：12:00-25:00、40:00-55:00（优先捞取，不排斥范围外好片段）" value={linkFocusRanges[input.url] ?? ''}
-          onChange={event => setLinkFocusRanges(previous => ({ ...previous, [input.url]: event.target.value }))} />
-      </label></div>)}</div>}
-      <div className="text-import-actions"><button className="button primary" disabled={!links.length || links.length + running > 3 || busy || dirty}>生成文字候选</button>
-        <p className="text-status">处理中 {running}/3{links.length + running > 3 ? ' · 超过并行上限' : ''}</p></div>
-      <p className="text-status text-source-help">飞书妙记需要授权并允许导出逐字稿；千问链接须能取得带时间码的原文。</p>
-    </form>
-    {error && <p className="text-error" role="alert">{error}</p>}
-    {historyNotice && <p className="text-status" role="status">{historyNotice}</p>}
-    {recent.length > 0 && <section className="panel text-panel">
-      <h2>本次处理</h2>
-      <div className="text-history">{recent.map(item => <div className="text-pending-row" key={item.id}>
-        <button type="button" aria-pressed={job?.id === item.id}
-          className={`text-history-row ${job?.id === item.id ? 'selected' : ''}`} disabled={dirty || busy}
-          onClick={() => { setError(''); chooseJob(item.id); }}>
-          <span><b>{item.name || sourceLabel(item)}</b> · {item.status === 'running' ? '处理中' : `${item.failureStage ?? '处理'}失败`}</span>
-          <RangeBadge job={item} />
-          <small title={item.message}>{item.message}</small>
-        </button>
-        {item.status === 'failed' && <button className="button primary" disabled={running >= 3 || busy || dirty || hasRunningLink(item)}
-          onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(item.id)]); })}>重试</button>}
-      </div>)}</div>
-    </section>}
-    {learning && <details className="panel text-panel">
-      <summary>初步输出经验 · {learning.confirmedFinals ?? 0} 份确认定稿 · {learning.replays} 场修改记录</summary>
-      <h2>通用经验</h2>
-      <p className="text-status">{learning.general.teachers} 位老师 · {learning.general.replays} 场回放。相同改法出现在不同老师的不同回放中，才会成为通用经验。</p>
-      {learning.general.rules.length ? <ul>{learning.general.rules.map(rule => <li key={rule}>{rule}</li>)}</ul>
-        : <p className="text-status">暂无跨老师反复出现的改法。</p>}
-      <h2>各老师的经验</h2>
-      <p className="text-status">选择这位老师时，初选、复审和文字初稿会参考其经验。选题好坏请在下方明确反馈，不会把模型自评当作认可。</p>
-      {learning.teachers.map(item => <details key={item.teacher} className="text-teacher-learning">
-        <summary>{item.teacher} · {item.replays} 场导出改稿</summary>
-        {item.rules.length > 0 && <ul>{item.rules.map(rule => <li key={rule}>{rule}</li>)}</ul>}
-        {item.examples.map((example, index) => <div key={index} className="text-learning-example">
-          <b>{example.topic}</b>
-          {example.hook && <p>开头从「{example.hook.before}」改为「{example.hook.after}」</p>}
-          {example.title && <p>标题从「{example.title.before}」改为「{example.title.after}」</p>}{example.body && <details><summary>已确认的完整正文前后对比</summary><h4>模型初稿</h4>{example.body.before.map((p, i) => <p key={i}>{p.text}</p>)}<h4>确认定稿</h4>{example.body.after.map((p, i) => <p key={i}>{p.text}</p>)}<p>{example.note}</p></details>}
-        </div>)}
-        {!item.rules.length && !item.examples.length && <p className="text-status">暂无在两场以上反复出现的专属改法。</p>}
-      </details>)}
-      {!learning.teachers.length && <p className="text-status">填写回放老师后可在这里查看各自的经验。若使用老师账号的规则与样片模式，请选择该账号的完整名称，避免混用。</p>}
-    </details>}
-    {successful.length > 0 && <section className="panel text-panel">
-      <div className="text-controls"><h2>场次历史</h2><input aria-label="搜索场次历史" placeholder="按回放名称、老师、标题、平台或链接搜索" value={historyQuery} onChange={event => setHistoryQuery(event.target.value)} /></div>
-      <p className="text-status">重新生成保留原稿。原文、时间范围、规则、老师反馈及模型相同时可复用选题复审。生成文字初稿仍会调用模型并产生费用。</p>
-      <div className="text-history">{history.map(item => <div className="text-pending-row" key={item.id}>
-        <button type="button" aria-pressed={job?.id === item.id}
-        className={`text-history-row ${job?.id === item.id ? 'selected' : ''}`} disabled={dirty || busy}
-        onClick={() => { setError(''); chooseJob(item.id); }}>
-        <span><b>{item.name || item.teacher || sourceLabel(item)}</b> · {new Date(item.createdAt).toLocaleString()} · {item.clips.length} 条候选</span>
-        <RangeBadge job={item} />
-        <small>{item.clips.map(candidate => candidate.name).join('、') || item.message}</small>
-        </button>
-        <div className="text-history-actions">
-        <button type="button" className="button small" aria-label={'重新生成：' + (item.name || item.teacher || sourceLabel(item))}
-          disabled={running >= 3 || busy || dirty || hasRunningLink(item)}
-          onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(item.id)]); })}>
-          {hasRunningLink(item) ? '正在生成…' : '重新生成'}
-        </button>
-        <button type="button" className="button small danger" aria-label={'删除：' + (item.name || item.teacher || sourceLabel(item))}
-          disabled={busy || dirty} onClick={() => void perform(() => deleteJob(item))}>删除</button>
-        </div>
-      </div>)}
-      {!history.length && <p className="text-status">没有匹配的场次</p>}</div>
-    </section>}
-    {job && <div className="panel text-panel">
-      <div className="text-controls">
-        <b>{job.name || sourceLabel(job)}</b>
-        <RangeBadge job={job} />
-        {job.sessionTopic && <span className="text-status">本场主题：{job.sessionTopic}</span>}
-        {job.teacher && <span className="text-status">{job.teacher}</span>}
-        <button className="button small" disabled={busy || dirty} onClick={() => { setNewName(job.name ?? ''); setNewTeacher(job.teacher ?? ''); }}>修改回放信息</button>
-        <button className="button ghost" disabled={busy} onClick={() => void perform(() => window.workbench.openTextSource(job.id))}>打开原回放</button>
-        <button className="button" disabled={busy || job.status === 'running' && !job.transcriptCount} onClick={() => {
-          if (transcript) setTranscript(null);
-          else void perform(async () => { setTranscript(await window.workbench.readTextTranscript(job.id)); });
-        }}>{transcript ? '收起整场逐字稿' : job.transcriptCount ? '查看整场逐字稿' : '获取整场逐字稿'}</button>
-        {job.status === 'failed' && <>
-          <button className="button" disabled={running >= 3 || busy || dirty || hasRunningLink(job)} onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(job.id)]); })}>重试此回放</button>
-          <button className="button small danger" disabled={busy || dirty}
-            onClick={() => void perform(() => deleteJob(job))}>删除失败记录</button>
-          {!job.transcriptCount && <button className="button" disabled={running >= 3 || busy || dirty || hasRunningLink(job)} onClick={() => void perform(async () => {
-            const next = await window.workbench.importTextSubtitle(job.id);
-            if (next) addJobs([next]);
-          })}>补传 SRT / VTT</button>}
-          {job.source === 'feishu' && !job.transcriptCount && <button className="button" disabled={busy} onClick={() => void perform(async () => {
-            const result = await window.workbench.connectFeishu();
-            setFeishuMessage(result.connected ? '飞书已连接，可以重新生成。' : result.message);
-          })}>连接飞书妙记</button>}
-        </>}
-      </div>
-      {newName !== null && <form className="text-controls" onSubmit={event => { event.preventDefault(); void perform(async () => {
-        const renamed = await window.workbench.renameTextJob(job.id, newName, newTeacher);
-        setJobs(previous => previous.map(item => item.id === renamed.id ? renamed : item));
-        setNewName(null);
-        setLearning(await window.workbench.getTextLearningSummary());
-      }); }}>
-        <input autoFocus aria-label="修改回放名称" placeholder="回放名称" maxLength={100} value={newName} onChange={event => setNewName(event.target.value)} />
-        <input aria-label="修改回放老师" placeholder="老师姓名" list="text-replay-teachers" maxLength={40} value={newTeacher} onChange={event => setNewTeacher(event.target.value)} />
-        <button className="button primary" disabled={busy}>保存回放信息</button>
-        <button className="button" type="button" disabled={busy} onClick={() => setNewName(null)}>取消</button>
-      </form>}
-      <p className="text-status" role="status">{job.message}</p>
-      {job.status !== 'running' && <form className="text-reslice" aria-labelledby="text-reslice-heading" onSubmit={event => {
-        event.preventDefault();
-        if (resliceDisabled) return;
-        void perform(async () => {
-          const ranges = resliceRanges.map(range => ({ startMs: inputTime(range.start), endMs: inputTime(range.end) }));
-          addJobs([await window.workbench.resliceTextJob(job.id, ranges)]);
-        });
-      }}>
-        <h3 id="text-reslice-heading">按时间范围重切</h3>
-        <p className="text-status">添加多段有效时间范围可跳过中间带货段。优先复用本地保存的整场原文，生成新的场次记录，保留原场次和已改稿件。</p>
-        {resliceRanges.map((range, index) => <div className="text-controls text-reslice-row" key={index} onFocus={() => setActiveRange(index)}>
-          {resliceRanges.length > 1 && <span>第 {index + 1} 段</span>}
-          <label>起点 <input aria-label={`第 ${index + 1} 段起点`} placeholder="00:00" value={range.start} onChange={event => updateRange(index, 'start', event.target.value)} /></label>
-          <label>终点 <input aria-label={`第 ${index + 1} 段终点`} placeholder="45:00" value={range.end} onChange={event => updateRange(index, 'end', event.target.value)} /></label>
-          {resliceRanges.length > 1 && <button type="button" className="button small" aria-label={`删除第 ${index + 1} 段`} disabled={busy}
-            onClick={() => {
-              setResliceRanges(previous => previous.filter((_, i) => i !== index));
-              setActiveRange(Math.min(index, resliceRanges.length - 2));
-            }}>删除</button>}
-        </div>)}
-        <div className="text-controls">
-          <button type="button" className="button" disabled={busy} onClick={() => {
-            setResliceRanges(previous => [...previous, emptyRange]);
-            setActiveRange(resliceRanges.length);
-          }}>+ 添加一段</button>
-          <button className="button primary" disabled={resliceDisabled}>按范围重切</button>
-        </div>
-      </form>}
-      {job.qualityAudit && <details><summary>本场质量复审 · 提名 {job.qualityAudit.proposed} 条，{job.qualityAudit.qualified === undefined ? '通过' : '择优生成'} {job.qualityAudit.approved} 条{job.qualityAudit.extraReview ? ' · 已跨题复核' : ''}{job.qualityAudit.reused ? ' · 复用同条件选题' : ''}</summary>
-        <p className="text-status">自动选稿单次最多生成 6 条。复审合格超过 6 条时先择优，再逐条编稿。通过模型复审的候选仍需人工审核。</p>
-        <ul>{job.qualityAudit.decisions.map((item, i) => <li key={i}><b>{item.round ? item.round + ' · ' : ''}{item.approved ? '通过' : '未通过'} · {item.name}</b>：{item.watchReason && <span>观看价值：{item.watchReason}；</span>}{item.reason}</li>)}</ul>
-      </details>}
-      {!!job.topicFeedbackUses?.length && <details><summary>本场反馈发送记录</summary>
-        <ul>{job.topicFeedbackUses.map((use, i) => <li key={i}>{topicFeedbackStageLabels[use.stage]} · 带入 {use.feedback.length} 条手动反馈并收到模型回复 · {new Date(use.respondedAt).toLocaleString()}</li>)}</ul>
-      </details>}
-      {job.transcriptSavedAt && <p className="text-status">整场原文已保存在本地 · {new Date(job.transcriptSavedAt).toLocaleString()}</p>}
-      {job.source === 'feishu' && feishuMessage && <p className="text-status">{feishuMessage}</p>}
-      {!!job.deliveries?.length && <details><summary>飞书交付记录（{job.deliveries.length}）</summary><ul className="text-deliveries">{job.deliveries.map(delivery =>
-        <li key={delivery.documentId}>{delivery.teacher}｜{delivery.title} · {new Date(delivery.exportedAt).toLocaleString()}
-          {delivery.url ? <button className="button small" disabled={busy} onClick={() => void perform(() => window.workbench.openFeishuDocument(delivery.url!))}>打开文档</button> : <span> · {delivery.documentId}</span>}</li>)}</ul></details>}
-      {job.clips.length > 0 && <div className="text-candidates">{job.clips.map(item => <button key={item.id} className={`button ${item.id === clip?.id ? 'primary' : ''}`}
-        disabled={job.status === 'running' || dirty || busy} onClick={() => { setClipId(item.id); setDraft(null); setSelection(null); setExported(null); }}>
-        {item.primaryRole ? `[${textClipRoleLabels[item.primaryRole]}] ` : ''}{item.name}
-      </button>)}</div>}
-    </div>}
-    {job && transcript && <section className="panel text-panel">
-      <div className="text-controls"><h2>整场逐字稿</h2><input aria-label="搜索逐字稿" placeholder="查找原文关键词" value={textQuery} onChange={event => { setTextQuery(event.target.value); setTextPage(0); }} /></div>
-      <form className="text-controls text-supplement" onSubmit={event => { event.preventDefault(); void perform(async () => {
-        const candidate = await window.workbench.supplementTextJob(job.id, inputTime(startAt), inputTime(endAt));
-        setJobs(await window.workbench.listTextJobs()); setClipId(candidate.id); setDraft(null); setSelection(null); setExported(null);
-      }); }}>
-        <label>起点 <input aria-label="补选起点" placeholder="00:00" value={startAt} onChange={event => setStartAt(event.target.value)} /></label>
-        <label>终点 <input aria-label="补选终点" placeholder="05:00" value={endAt} onChange={event => setEndAt(event.target.value)} /></label>
-        <button className="button" disabled={busy || dirty || job.status === 'running' || !startAt || !endAt}>在此范围补选</button>
-        <span className="text-status">单次最多 30 分钟，补选保留已有候选，可追加到 6 条以上。</span>
-      </form>
-      {job.status !== 'running' && <div className="text-controls text-time-target">
-        <label>逐字稿起止时间填入 <select value={transcriptTimeTarget} onChange={event => setTranscriptTimeTarget(event.target.value === 'reslice' ? 'reslice' : 'supplement')}>
-          <option value="supplement">手动补选</option>
-          <option value="reslice">重切第 {activeRange + 1} 段</option>
-        </select></label>
-      </div>}
-      <div className="text-source-lines">{filtered.slice(textPage * pageSize, (textPage + 1) * pageSize).map(unit => <div className="text-source-line" key={unit.id}>
-        <span className="text-status">{label(unit)}</span><span>{unit.text}</span>
-        <div className="text-controls"><button type="button" className="button small" onClick={() => setTranscriptTime('start', unit.startMs)}>设起点</button>
-          <button type="button" className="button small" onClick={() => setTranscriptTime('end', unit.endMs)}>设终点</button></div>
-      </div>)}</div>
-      <div className="text-controls"><button className="button small" disabled={textPage === 0} onClick={() => setTextPage(textPage - 1)}>上一页</button>
-        <span className="text-status">{textPage + 1}/{pages} 页 · {filtered.length} 段</span>
-        <button className="button small" disabled={textPage + 1 >= pages} onClick={() => setTextPage(textPage + 1)}>下一页</button></div>
-    </section>}
-    {clip && job?.status !== 'running' && <div className="panel text-panel">
-      <details open><summary>选题反馈</summary>
-        <p className="text-status">写下具体的取舍理由。重选时会跳过你否掉的同场原文，同老师后续选题会核对这些理由。</p>
-        <div className="text-controls">
-          {(['good', 'bad'] as const).map(verdict => <button type="button" className={`button small${topicVerdict === verdict ? ' primary' : ''}`} key={verdict} disabled={busy}
-            aria-pressed={topicVerdict === verdict} onClick={() => { setTopicVerdict(verdict); setTopicReason(qualityFeedback?.verdict === verdict ? qualityFeedback.reason : ''); }}>{topicVerdictLabels[verdict]}</button>)}
-          <select aria-label="其他未采用原因" value={topicVerdict && !['good', 'bad'].includes(topicVerdict) ? topicVerdict : ''} disabled={busy}
-            onChange={e => {
-              const verdict = (e.target.value || null) as TextTopicVerdict | null;
-              setTopicVerdict(verdict);
-              setTopicReason(dispositionFeedback?.verdict === verdict ? dispositionFeedback.reason : '');
-            }}>
-            <option value="">记录其他未采用原因…</option>
-            <option value="incomplete">题目好，但原话没讲完整</option><option value="duplicate">已做过或重复</option><option value="deferred">暂时不采用</option>
-          </select>
-        </div>
-        {topicVerdict && <form key={topicVerdict} onSubmit={e => {
-          e.preventDefault();
-          const reason = topicReason.trim();
-          if (!reason || busy) return;
-          void perform(async () => updateTopicFeedback(await window.workbench.rateTextTopic(job!.id, clip.id, topicVerdict, reason)));
-        }}>
-          <label>{topicVerdictLabels[topicVerdict]}的原因
-            <input autoFocus aria-label="选题反馈原因" placeholder="例如：只有报分数，没有解释怎么选" maxLength={800} value={topicReason} onChange={e => setTopicReason(e.target.value)} />
-          </label>
-          <div className="text-controls">
-            <button className="button small primary" type="submit" disabled={busy || !topicReason.trim()}>保存反馈</button>
-            <button className="button small" type="button" disabled={busy} onClick={() => { setTopicVerdict(null); setTopicReason(''); }}>取消</button>
+  const hookPicks = clip ? allHookPicks(clip) : [];
+  const selectionTouchesHook = selections.some(sel => {
+    const hookForUnit = hookPicks.find(pick => pick.id === sel.id);
+    return Boolean(hookForUnit?.ranges.some(([a, b]) => a < sel.range[1] && b > sel.range[0]));
+  });
+  const selectedCharCount = clip
+    ? selections.reduce((sum, sel) => sum + Math.max(0, sel.range[1] - sel.range[0]), 0)
+    : 0;
+
+  return (
+    <section className="ts-root">
+      <datalist id="text-replay-teachers">
+        {teachers.map(name => <option key={name} value={name} />)}
+      </datalist>
+
+      {/* ==================== STAGE A: CRYSTAL HOME ==================== */}
+      {stage === 'home' && (
+        <div className="ts-home crystal-fade" data-page={homePage} onWheel={handleHomeWheel}>
+          <div className="ts-hero-screen">
+            <div className="ts-hero">
+              <h1 className="ts-hero-title">直播切片工作台</h1>
+
+              {/* Central Crystal Command Bar */}
+              <form
+                className={`ts-command-shell crystal-island ${links.length > 0 ? 'expanded' : ''}`}
+                onSubmit={event => {
+                  event.preventDefault();
+                  if (!links.length) {
+                    linkInputRef.current?.focus();
+                    return;
+                  }
+                  if (links.length + running > 3 || busy) return;
+                  void perform(() => start(links));
+                }}
+              >
+                <div className="ts-command-row">
+                  <textarea
+                    ref={linkInputRef}
+                    aria-label="回放分享链接"
+                    rows={links.length > 1 ? Math.min(3, links.length) : 1}
+                    placeholder="粘贴直播回放链接，自动生成精选文字稿…"
+                    value={url}
+                    onChange={event => setUrl(event.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="ts-primary-cta hero-glow"
+                    disabled={links.length + running > 3 || busy}
+                  >
+                    {busy ? '提交中…' : '开始选稿'}
+                  </button>
+                </div>
+
+                {/* Progressive Disclosure Config Tray (only appears when links are pasted!) */}
+                {links.length > 0 && links.length <= 3 && (
+                  <div className="ts-command-drawer">
+                    {links.map((input, i) => (
+                      <div className="ts-link-config" key={i}>
+                        <div className="ts-link-grid">
+                          <label>
+                            <span>回放 {links.length > 1 ? i + 1 : ''} 名称</span>
+                            <input
+                              aria-label={`回放 ${i + 1} 名称`}
+                              maxLength={100}
+                              placeholder="选填，例如：12.08 胡老师场"
+                              value={input.name ?? ''}
+                              onChange={event => setLinkNames(previous => ({ ...previous, [input.url]: event.target.value }))}
+                            />
+                          </label>
+                          <label>
+                            <span>归属老师</span>
+                            <input
+                              aria-label={`回放 ${i + 1} 老师`}
+                              list="text-replay-teachers"
+                              maxLength={40}
+                              placeholder="选择或输入老师名（自动套用对应规则）"
+                              value={input.teacher ?? ''}
+                              onChange={event => setLinkTeachers(previous => ({ ...previous, [input.url]: event.target.value }))}
+                            />
+                          </label>
+                          <label>
+                            <span>重点关注话题（选填）</span>
+                            <input
+                              aria-label={`回放 ${i + 1} 本场主题`}
+                              maxLength={120}
+                              placeholder="优先关注，不排斥其他好题"
+                              value={input.sessionTopic ?? ''}
+                              onChange={event => setLinkTopics(previous => ({ ...previous, [input.url]: event.target.value }))}
+                            />
+                          </label>
+                          <label>
+                            <span>重点时间段（选填）</span>
+                            <input
+                              aria-label={`回放 ${i + 1} 重点时间段`}
+                              maxLength={120}
+                              placeholder="例如：12:00-25:00、40:00-55:00"
+                              value={linkFocusRanges[input.url] ?? ''}
+                              onChange={event => setLinkFocusRanges(previous => ({ ...previous, [input.url]: event.target.value }))}
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    ))}
+                    <div className="ts-command-footer">
+                      <label className="ts-limit-select">
+                        <span>每场最多出稿</span>
+                        <select
+                          aria-label="每场最多出稿条数"
+                          value={maxCandidates}
+                          disabled={busy}
+                          onChange={event => setMaxCandidates(Number(event.target.value) || 6)}
+                        >
+                          {[4, 5, 6, 7, 8, 9, 10, 11, 12].map(count => (
+                            <option key={count} value={count}>
+                              {count} 条{count === 6 ? '（默认）' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <span className="ts-muted">
+                        当前并行 {running}/3{links.length + running > 3 ? ' · 超出上限' : ''} · 飞书妙记需先授权
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </form>
+
+              {/* 3 Quick-Access Recent Session Pills (matching benchmark visual) */}
+              {links.length === 0 && successful.length > 0 && (
+                <div className="ts-quick-pills">
+                  {successful.slice(0, 3).map(item => (
+                    <button
+                      type="button"
+                      key={item.id}
+                      className="ts-quick-pill"
+                      onClick={() => {
+                        setError('');
+                        chooseJob(item.id, true);
+                      }}
+                    >
+                      <strong>{item.name || item.teacher || sourceLabel(item)}</strong>
+                      <span>· {item.clips.length} 条候选</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {error && <p className="ts-banner error" role="alert">{error}</p>}
+              {historyNotice && <p className="ts-banner info" role="status">{historyNotice}</p>}
+            </div>
+
+            {(successful.length > 0 || recent.length > 0) && (
+              <button
+                type="button"
+                className="ts-scroll-hint"
+                onClick={() => setHomePage('history')}
+              >
+                {recent.length > 0
+                  ? `↓ ${recent.length} 场正在处理 · 向下滑动查看全部 ${successful.length} 场历史记录`
+                  : `↓ 向下滑动查看全部 ${successful.length} 场历史记录`}
+              </button>
+            )}
           </div>
-        </form>}
-        <div role="status">
-          {qualityFeedback && feedbackStatus(qualityFeedback)}
-          {dispositionFeedback && feedbackStatus(dispositionFeedback)}
-        </div>
-        {(qualityFeedback || dispositionFeedback) && <button type="button" className="button small" disabled={busy}
-          onClick={() => void perform(async () => updateTopicFeedback(await window.workbench.clearTextTopicFeedback(job!.id, clip.id)))}>清除本条反馈</button>}
-      </details>
-      <details><summary>模型初稿与当前稿 · 完整正文对比</summary>
-        <p className="text-status">逐段保留初稿与当前稿，标明删选、补回和顺序变化。记录行为，不凭空判断你的修改动机。</p>
-        {comparison && <>
-          <div className="text-comparison-grid">
-            <div><h3>模型初稿</h3><p><b>{clip.initialEdit?.title}</b></p><p>开头：{clip.initialEdit?.hook ? textOf(clip.units.find(u => u.id === clip.initialEdit!.hook!.id)!, clip.initialEdit.hook) : '无单独开头'}</p>{comparison.before.map((p, i) => <p key={i}><small>{p.id}</small> {p.text}</p>)}</div>
-            <div><h3>当前文字稿</h3><p><b>{clip.title}</b></p><p>开头：{clip.hook ? textOf(clip.units.find(u => u.id === clip.hook!.id)!, clip.hook) : '无单独开头'}</p>{comparison.after.map((p, i) => <p key={i}><small>{p.id}</small> {p.text}</p>)}</div>
+
+          <div className="ts-history-screen" ref={historySectionRef}>
+            <div className="ts-history-inner">
+              <div className="ts-back-hero-row">
+                <button type="button" className="ts-back-hero-pill" onClick={() => setHomePage('hero')}>
+                  ↑ 返回首屏链接框
+                </button>
+              </div>
+
+          {/* Active / Failed Queue Strip */}
+          {recent.length > 0 && (
+            <div className="ts-home-section">
+              <div className="ts-section-label">进行中与待处理（{recent.length}）</div>
+              <div className="ts-queue-list">
+                {recent.map(item => (
+                  <div className={`ts-queue-card crystal-card ${item.status}`} key={item.id}>
+                    <button
+                      type="button"
+                      className="ts-queue-main"
+                      onClick={() => chooseJob(item.id, true)}
+                    >
+                      <div className="ts-queue-top">
+                        <span className={`ts-status-dot ${item.status}`} />
+                        <strong>{item.name || item.teacher || sourceLabel(item)}</strong>
+                        {item.teacher && <span className="ts-teacher-chip">{item.teacher}</span>}
+                        <RangeBadge job={item} />
+                      </div>
+                      <small>{item.message || (item.status === 'running' ? '正在分析处理中…' : '处理未完成，可重试')}</small>
+                    </button>
+                    <div className="ts-queue-actions">
+                      {item.status === 'failed' && (
+                        <>
+                          <button
+                            type="button"
+                            className="button primary small"
+                            disabled={running >= 3 || busy || hasRunningLink(item)}
+                            onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(item.id)], true); })}
+                          >
+                            重试
+                          </button>
+                          {!item.transcriptCount && (
+                            <button
+                              type="button"
+                              className="button small"
+                              disabled={running >= 3 || busy || hasRunningLink(item)}
+                              onClick={() => void perform(async () => {
+                                const next = await window.workbench.importTextSubtitle(item.id);
+                                if (next) addJobs([next], true);
+                              })}
+                            >
+                              补传字幕
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="button ghost small danger-text"
+                            disabled={busy}
+                            onClick={() => void perform(() => deleteJob(item))}
+                          >
+                            删除
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Recent Ready Sessions Grid */}
+          <div className="ts-home-section">
+            <div className="ts-sessions-bar">
+              <div className="ts-teacher-filters">
+                <button
+                  type="button"
+                  className={`ts-filter-pill ${teacherFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setTeacherFilter('all')}
+                >
+                  全部场次（{successful.length}）
+                </button>
+                {teachers.map(name => {
+                  const count = successful.filter(j => j.teacher === name).length;
+                  if (!count) return null;
+                  return (
+                    <button
+                      type="button"
+                      key={name}
+                      className={`ts-filter-pill ${teacherFilter === name ? 'active' : ''}`}
+                      onClick={() => setTeacherFilter(name)}
+                    >
+                      {name}（{count}）
+                    </button>
+                  );
+                })}
+              </div>
+              {successful.length > 0 && (
+                <input
+                  className="ts-search-input"
+                  aria-label="搜索场次历史"
+                  placeholder="搜索回放、老师或标题…"
+                  value={historyQuery}
+                  onChange={event => setHistoryQuery(event.target.value)}
+                />
+              )}
+            </div>
+
+            {history.length === 0 ? (
+              <div className="ts-empty-home crystal-card">
+                {successful.length === 0
+                  ? '还没有选稿场次，往上方高透玻璃框里粘贴第一条回放链接即可开始。'
+                  : '没有找到匹配的场次，试试切换老师或清空搜索词。'}
+              </div>
+            ) : (
+              <div className="ts-session-grid">
+                {history.map(item => {
+                  const deliveredCount = item.deliveries?.length ?? 0;
+                  return (
+                    <article className="ts-session-card crystal-card" key={item.id}>
+                      <button
+                        type="button"
+                        className="ts-session-card-body"
+                        onClick={() => {
+                          setError('');
+                          chooseJob(item.id, true);
+                        }}
+                      >
+                        <div className="ts-session-card-head">
+                          <strong>{item.name || item.teacher || sourceLabel(item)}</strong>
+                          <span className="ts-count-pill">{item.clips.length} 条</span>
+                        </div>
+                        <div className="ts-session-meta">
+                          {item.teacher && <span className="ts-teacher-chip">{item.teacher}</span>}
+                          {deliveredCount > 0 && <span className="ts-exported-chip">已导 {deliveredCount}</span>}
+                          <span>{new Date(item.createdAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                        </div>
+                        <RangeBadge job={item} />
+                        <p className="ts-session-preview">
+                          {item.clips.slice(0, 3).map(c => c.title || c.name).join(' · ') || item.message}
+                        </p>
+                      </button>
+                      <div className="ts-session-card-foot">
+                        <button
+                          type="button"
+                          className="ts-subtle-btn"
+                          disabled={running >= 3 || busy || hasRunningLink(item)}
+                          onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(item.id)], true); })}
+                        >
+                          {hasRunningLink(item) ? '正在生成…' : '重新生成'}
+                        </button>
+                        <button
+                          type="button"
+                          className="ts-subtle-btn danger-text"
+                          disabled={busy}
+                          onClick={() => void perform(() => deleteJob(item))}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
           </div>
-          <h3>正文取舍记录</h3>{comparison.changes.map(c => <div key={c.id}><b>{c.id}{c.moved ? ' · 调整顺序' : ''}</b>
-            {c.removed.map((t, i) => <p key={'r' + i}>删去：{t}</p>)}{c.added.map((t, i) => <p key={'a' + i}>补回原话：{t}</p>)}
-            {c.toHook?.map((t, i) => <p key={'h' + i}>移到开头：{t}</p>)}{c.fromHook?.map((t, i) => <p key={'b' + i}>开头内容加入正文：{t}</p>)}
-            {!c.removed.length && !c.added.length && !c.toHook?.length && !c.fromHook?.length && !c.moved && <p>原样保留：{c.after}</p>}
-          </div>)}
-        </>}
-      </details>
-      <section className="text-final-confirmation">
-        <h3>定稿确认与学习</h3>
-        <p className="text-status">{clip.confirmedFinal ? finalVersionMatches(clip) ? '已确认定稿 v' + clip.confirmedFinal.revision + '，这份完整前后对比会用于后续初步输出。' : clip.confirmedFinal.status === 'withdrawn' ? '已撤销定稿确认，不再作为当前学习样例。' : '稿件已修改，需要重新确认定稿；新稿暂不作为完整学习样例。' : '尚未确认。保存是草稿，导出记录采用事实；点击确认才把当前稿作为完整学习样例。'}</p>
-        {clip.lastExport && <p className="text-status">{JSON.stringify(clip.lastExport.edit) === JSON.stringify({ title: clip.title, hook: clip.hook, repeatHook: clip.repeatHook, body: clip.body }) ? '工作台最近成功发送的版本与当前稿一致；不读取飞书里的后续手改。' : '工作台最近成功发送的是另一版本；当前稿尚未完成相同版本的交付。'}</p>}
-        <input aria-label="定稿学习备注" placeholder="选填：典型取舍原因，例如保留案例是为了支撑观点，不必每句话解释" maxLength={800} value={finalNote} onChange={e => setFinalNote(e.target.value)} />
-        <div className="text-controls"><button type="button" className="button primary" disabled={busy || dirty || !job?.teacher || !clip.body.length || !clip.initialEdit}
-          onClick={() => void perform(async () => { updateSaved(await window.workbench.confirmTextFinal(job!.id, clip.id, finalNote, { title: clip.title, hook: clip.hook, repeatHook: clip.repeatHook, body: clip.body })); setLearning(await window.workbench.getTextLearningSummary()); })}>确认当前稿为定稿并学习</button>
-          {clip.confirmedFinal && clip.confirmedFinal.status !== 'withdrawn' && <button type="button" className="button" disabled={busy || dirty} onClick={() => void perform(async () => { updateSaved(await window.workbench.withdrawTextFinal(job!.id, clip.id)); setLearning(await window.workbench.getTextLearningSummary()); })}>撤销定稿确认</button>}
+          </div>
+          </div>
         </div>
-        {dirty && <p className="text-status">请先保存改稿，再确认最终版本。</p>}
-        {!clip.initialEdit && <p className="text-status">这条旧记录缺少模型初稿，请重新生成后再使用完整对比学习。</p>}
-        {!job?.teacher && <p className="text-status">请先填写老师姓名，以免把不同老师的偏好混用。</p>}
-        {!!clip.finalHistory?.length && <details><summary>已确认版本记录（{clip.finalHistory.length}）</summary>{clip.finalHistory.map(v => <details key={v.revision}><summary>v{v.revision} · {new Date(v.confirmedAt).toLocaleString()} · {v.teacher}</summary><p>{v.note || '未填写备注'}</p><b>{v.edit.title}</b>{readingOrder({ ...clip, ...v.edit }).map(p => <p key={p.position}>{p.text}</p>)}</details>)}</details>}
-      </section>
-      <div className="text-controls"><input aria-label="交付标题" value={clip.title} maxLength={200} disabled={busy} onChange={event => change({ title: event.target.value })} />
-        <button className="button primary" disabled={busy || !dirty || !clip.title.trim()} onClick={() => void perform(save)}>保存改稿</button>
-        <button className="button ghost" disabled={busy || !dirty} onClick={() => { setDraft(saved ?? null); setDirty(false); setSelection(null); }}>撤销未保存修改</button></div>
-      <p className="text-status">
-        原直播 {clipTime(clip.units[0].startMs)}–{clipTime(clip.units.at(-1)!.endMs, true)}
-        {clip.primaryRole ? ` · 主角色：${textClipRoleLabels[clip.primaryRole]}` : ''}
-        {clip.topicAngle ? ` · 角度：${textTopicAngleLabels[clip.topicAngle]}` : ''}
-        {clip.ruleVersion ? ` · 规则 ${clip.ruleVersion}` : ''}
-        {' · '}{dirty ? '有未保存修改' : '已保存'}
-      </p>
-      {clip.angleRotationWarning && <p className="text-error" role="status">{clip.angleRotationWarning}</p>}
-      <details><summary>标题候选、开头候选与入选理由</summary>
-        <p>{clip.topicValue} · {clip.completeness}</p>
-        <div className="text-options">{clip.titles.map(title => <button className="button" key={title} disabled={busy} onClick={() => change({ title })}>{title}</button>)}</div>
-        <div className="text-options">{clip.hooks.map((hook, i) => <button className="button" key={i} disabled={busy} onClick={() => chooseHook(hook)}>用作开头 · {textOf(unitFor(hook), hook)}</button>)}</div>
-      </details>
-      <p><b>当前开头</b> {clip.hook ? textOf(unitFor(clip.hook), clip.hook) : '未单独设开头'}</p>
-      <label><input type="checkbox" checked={clip.repeatHook} disabled={busy || !clip.hook} onChange={event => setRepeat(event.target.checked)} /> 开头原位置也保留</label>
-      <details><summary>文字稿顺序与段落调整</summary><ol className="text-order">{clip.body.map((pick, i) => <li key={pick.id}>
-        <span className={moved.has(pick.id) ? 'text-yellow' : ''}>{textOf(unitFor(pick), pick)}</span>
-        <button className="button small" aria-label={`上移第 ${i + 1} 段`} disabled={busy || i === 0} onClick={() => move(i, -1)}>上移</button>
-        <button className="button small" aria-label={`下移第 ${i + 1} 段`} disabled={busy || i === clip.body.length - 1} onClick={() => move(i, 1)}>下移</button>
-      </li>)}</ol></details>
-      <details><summary>通读文字初稿与衔接检查</summary>
-        <p className="text-read">{sequence.map(part => part.text).join('') || '尚未选中文字'}</p>
-        <button className="button" disabled={busy || !sequence.length || !clip.title.trim()} onClick={() => void perform(async () => {
-          await save(); updateSaved(await window.workbench.reviewTextClip(job!.id, clip.id));
-        })}>用 DeepSeek 检查衔接</button>
-        {clip.review && <><p>{clip.review.summary}</p><ol>{clip.review.issues.map((issue, i) => <li key={i}>
-          <blockquote>{sequence[issue.from - 1]?.text}{issue.to !== issue.from && ` ｜ ${sequence[issue.to - 1]?.text}`}</blockquote>{issue.why} {issue.suggestion}
-        </li>)}</ol></>}
-      </details>
-      <section className="text-feishu">
-        <h2>飞书交付</h2>
-        <p className="text-status">填写已有文档或知识库文档链接，会按导入日期追加切片。填写云盘文件夹或留空则新建文档。</p>
-        {delivery && <p className="text-status">这条稿件已交付。保存后同步到最近交付文档的对应切片，文档中已有人工改动时会提示核对。</p>}
-        {delivery?.syncedAt && !delivery.syncError && <p className="text-status">最近同步：{new Date(delivery.syncedAt).toLocaleString()}</p>}
-        {delivery?.syncError && <p className="text-error" role="status">本地稿件已保存，飞书同步失败：{delivery.syncError}{' '}
-          <button className="button small" disabled={busy} onClick={() => void perform(() => window.workbench.syncTextClip(job!.id, clip.id))}>重试同步</button></p>}
-        <div className="text-controls text-actions">
-          <button className="button" disabled={busy} onClick={() => void perform(async () => {
-            const status = await window.workbench.connectFeishuDocument();
-            setFeishuMessage(status.connected ? '飞书账号已连接，可以导出。' : status.message);
-          })}>授权飞书文档</button>
-          <button className="button primary" disabled={busy || !sequence.length || !clip.title.trim()} onClick={() => {
-            setTeacher(job?.teacher ?? '');
-            setFeishuFolder(destinations[job?.teacher ?? ''] ?? '');
-            setError('');
-            exportDialog.current?.showModal();
-          }}>导出到飞书</button>
+      )}
+
+      {/* ==================== STAGE B: CRYSTAL FOCUSED EDITOR ==================== */}
+      {stage === 'editor' && job && (
+        <div className="ts-editor-layout crystal-fade">
+
+          {/* Left Floating Crystal Clip List */}
+          <aside className="ts-clip-rail crystal-island">
+            <div className="ts-rail-top">
+              <button
+                type="button"
+                className="ts-back-pill"
+                onClick={() => {
+                  if (dirty && !window.confirm('当前稿件有未保存修改，返回会放弃这些修改，确定吗？')) return;
+                  setDirty(false);
+                  setDraft(null);
+                  setStage('home');
+                }}
+              >
+                ← 全部场次
+              </button>
+              <div className="ts-rail-session">
+                <strong title={job.name || sourceLabel(job)}>{job.name || sourceLabel(job)}</strong>
+                <div className="ts-rail-session-meta">
+                  <span>{job.teacher || '未填老师'}</span>
+                  <span>·</span>
+                  <span>{job.clips.length} 条候选</span>
+                </div>
+                <RangeBadge job={job} />
+              </div>
+            </div>
+
+            {job.status === 'running' ? (
+              <div className="ts-rail-empty">
+                <span className="ts-status-dot running" />
+                <p>{job.message || '正在分析生成候选…'}</p>
+              </div>
+            ) : job.clips.length === 0 ? (
+              <div className="ts-rail-empty">
+                <p>{job.message || '本场暂无候选稿件'}</p>
+              </div>
+            ) : (
+              <div className="ts-clip-list">
+                {job.clips.map((item, idx) => {
+                  const deliv = job.deliveries?.find(d => d.clipId === item.id);
+                  const hasFb = Boolean(savedTopicQuality(item) || savedTopicDisposition(item));
+                  const isActive = item.id === clip?.id;
+                  return (
+                    <button
+                      type="button"
+                      key={item.id}
+                      className={`ts-clip-item ${isActive ? 'active' : ''}`}
+                      disabled={dirty || busy}
+                      onClick={() => {
+                        setClipId(item.id);
+                        setDraft(null);
+                        setSelections([]);
+                        setExported(null);
+                      }}
+                    >
+                      <span className="ts-clip-index">{String(idx + 1).padStart(2, '0')}</span>
+                      <span className="ts-clip-title">{item.title || item.name}</span>
+                      <span className="ts-clip-dots">
+                        {deliv?.bitableSynced && <i className="dot green" title="已导出并写入排期表" />}
+                        {deliv && !deliv.bitableSynced && <i className="dot amber" title="已导文档，排期表待同步" />}
+                        {hasFb && <i className="dot blue" title="已有选题反馈" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="ts-rail-bottom">
+              <button
+                type="button"
+                className={`ts-rail-tool ${drawer === 'transcript' ? 'active' : ''}`}
+                disabled={busy || (job.status === 'running' && !job.transcriptCount)}
+                onClick={() => void openTranscriptDrawer()}
+              >
+                整场逐字稿与补选
+              </button>
+              <button
+                type="button"
+                className={`ts-rail-tool ${drawer === 'reslice' ? 'active' : ''}`}
+                disabled={busy || job.status === 'running'}
+                onClick={() => setDrawer(prev => (prev === 'reslice' ? null : 'reslice'))}
+              >
+                按时间范围重切
+              </button>
+              <button
+                type="button"
+                className={`ts-rail-tool ${drawer === 'rename' ? 'active' : ''}`}
+                disabled={busy || dirty}
+                onClick={() => {
+                  setNewName(job.name ?? '');
+                  setNewTeacher(job.teacher ?? '');
+                  setDrawer(prev => (prev === 'rename' ? null : 'rename'));
+                }}
+              >
+                修改回放与老师
+              </button>
+            </div>
+          </aside>
+
+          {/* Right Suspended Crystal Editorial Canvas */}
+          <div className="ts-editor-island crystal-island">
+            {/* 52px Native Apple Toolbar */}
+            <header className="ts-editor-toolbar">
+              <div className="ts-toolbar-left">
+                {delivery ? (
+                  delivery.bitableSynced ? (
+                    <span className="ts-sync-chip ok" title={delivery.bitableMessage}>
+                      已入排期
+                      {delivery.url && (
+                        <button
+                          type="button"
+                          className="ts-chip-link"
+                          onClick={() => void perform(() => window.workbench.openFeishuDocument(delivery.url!))}
+                        >
+                          打开文档
+                        </button>
+                      )}
+                    </span>
+                  ) : (
+                    <span className="ts-sync-chip warn" title={delivery.bitableMessage}>
+                      排期待同步
+                      <button
+                        type="button"
+                        className="ts-chip-link"
+                        disabled={busy}
+                        onClick={() => void perform(async () => {
+                          await save();
+                          await window.workbench.syncTextClipBitable(job.id, clip!.id);
+                          setJobs(await window.workbench.listTextJobs());
+                        })}
+                      >
+                        重试
+                      </button>
+                    </span>
+                  )
+                ) : (
+                  <span className="ts-muted">{job.teacher || '未填老师'} · {sourceLabel(job)}</span>
+                )}
+              </div>
+
+              {/* Center: Spring Segmented Control */}
+              {clip && (
+                <div className="ts-seg-control" data-index={editorTab === 'transcript' ? '0' : '1'}>
+                  <div className="ts-seg-thumb" />
+                  <button
+                    type="button"
+                    className={`ts-seg-btn ${editorTab === 'transcript' ? 'active' : ''}`}
+                    onClick={() => setEditorTab('transcript')}
+                  >
+                    划选原文
+                  </button>
+                  <button
+                    type="button"
+                    className={`ts-seg-btn ${editorTab === 'readout' ? 'active' : ''}`}
+                    onClick={() => setEditorTab('readout')}
+                  >
+                    通读成片
+                  </button>
+                </div>
+              )}
+
+              {/* Right: Primary Export + Frosted Popover Menu */}
+              <div className="ts-toolbar-right">
+                {clip && (
+                  <button
+                    type="button"
+                    className="ts-primary-cta small"
+                    disabled={busy || !sequence.length || !clip.title.trim()}
+                    onClick={() => {
+                      setTeacher(job.teacher ?? '');
+                      setFeishuFolder(destinations[job.teacher ?? ''] ?? '');
+                      setError('');
+                      exportDialog.current?.showModal();
+                    }}
+                  >
+                    导出到飞书
+                  </button>
+                )}
+
+                <div className="ts-more-wrap">
+                  <button
+                    type="button"
+                    className="ts-icon-btn"
+                    title="更多操作"
+                    onClick={e => {
+                      e.stopPropagation();
+                      setMoreMenuOpen(open => !open);
+                    }}
+                  >
+                    ···
+                  </button>
+                  <div
+                    className={`ts-popover crystal-popover ${moreMenuOpen ? '' : 'closed'}`}
+                    onClick={e => e.stopPropagation()}
+                  >
+                    {clip && (
+                      <button
+                        type="button"
+                        disabled={busy || !sequence.length || !clip.title.trim()}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          setEditorTab('readout');
+                          void perform(async () => {
+                            await save();
+                            updateSaved(await window.workbench.reviewTextClip(job.id, clip.id));
+                          });
+                        }}
+                      >
+                        用 AI 检查口播衔接
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setDrawer(prev => (prev === 'audit' ? null : 'audit'));
+                      }}
+                    >
+                      质量复审、初稿对比与交付记录
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void perform(() => window.workbench.openTextSource(job.id));
+                      }}
+                    >
+                      在浏览器打开原回放
+                    </button>
+                    <div className="ts-popover-sep" />
+                    {authorizingFeishu ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void window.workbench.cancelFeishuConnect();
+                          setAuthorizingFeishu(false);
+                          setFeishuMessage('已取消等待飞书授权。');
+                        }}
+                      >
+                        取消等待飞书授权
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          setError('');
+                          setAuthorizingFeishu(true);
+                          setFeishuMessage('请在弹出的浏览器页面完成飞书授权（若需取消可在「···」中取消）。');
+                          void window.workbench
+                            .connectFeishuDocument()
+                            .then(status => setFeishuMessage(status.connected ? '飞书账号已连接，可以导出。' : status.message))
+                            .catch(err => {
+                              const msg = err instanceof Error ? err.message : String(err);
+                              if (msg.includes('取消')) setFeishuMessage(msg);
+                              else setError(msg);
+                            })
+                            .finally(() => setAuthorizingFeishu(false));
+                        }}
+                      >
+                        授权 / 重新连接飞书文档
+                      </button>
+                    )}
+                    {delivery && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void perform(async () => {
+                            await save();
+                            await window.workbench.syncTextClipBitable(job.id, clip!.id);
+                            setJobs(await window.workbench.listTextJobs());
+                          });
+                        }}
+                      >
+                        重新同步排期表
+                      </button>
+                    )}
+                    {delivery?.syncError && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void perform(() => window.workbench.syncTextClip(job.id, clip!.id));
+                        }}
+                      >
+                        重试同步飞书文档
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </header>
+
+            {error && <p className="ts-banner error inline" role="alert">{error}</p>}
+            {feishuMessage && <p className="ts-banner info inline" role="status">{feishuMessage}</p>}
+            {exported && (
+              <div className="ts-banner ok inline" role="status">
+                <span>飞书文档已生成{delivery?.bitableSynced ? ` · ${delivery.bitableMessage}` : ''}</span>
+                {exported.url && (
+                  <button
+                    type="button"
+                    className="ts-chip-link"
+                    onClick={() => void perform(() => window.workbench.openFeishuDocument(exported.url!))}
+                  >
+                    打开飞书文档
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Optional Contextual Drawer (Hidden unless explicitly toggled!) */}
+            {drawer === 'rename' && (
+              <div className="ts-drawer crystal-subpanel">
+                <form
+                  className="ts-drawer-row"
+                  onSubmit={event => {
+                    event.preventDefault();
+                    void perform(async () => {
+                      const renamed = await window.workbench.renameTextJob(job.id, newName, newTeacher);
+                      setJobs(previous => previous.map(item => item.id === renamed.id ? renamed : item));
+                      setDrawer(null);
+                    });
+                  }}
+                >
+                  <input
+                    autoFocus
+                    aria-label="修改回放名称"
+                    placeholder="回放名称"
+                    maxLength={100}
+                    value={newName}
+                    onChange={e => setNewName(e.target.value)}
+                  />
+                  <input
+                    aria-label="修改回放老师"
+                    placeholder="老师姓名"
+                    list="text-replay-teachers"
+                    maxLength={40}
+                    value={newTeacher}
+                    onChange={e => setNewTeacher(e.target.value)}
+                  />
+                  <button type="submit" className="button primary small" disabled={busy}>保存</button>
+                  <button type="button" className="button ghost small" onClick={() => setDrawer(null)}>关闭</button>
+                </form>
+              </div>
+            )}
+
+            {drawer === 'reslice' && (
+              <div className="ts-drawer crystal-subpanel">
+                <div className="ts-drawer-head">
+                  <strong>按时间范围重切（可多段跳过带货段）</strong>
+                  <button type="button" className="button ghost small" onClick={() => setDrawer(null)}>关闭</button>
+                </div>
+                <form
+                  className="ts-reslice-form"
+                  onSubmit={event => {
+                    event.preventDefault();
+                    if (resliceDisabled) return;
+                    void perform(async () => {
+                      const ranges = resliceRanges.map(range => ({ startMs: inputTime(range.start), endMs: inputTime(range.end) }));
+                      addJobs([await window.workbench.resliceTextJob(job.id, ranges)], true);
+                      setDrawer(null);
+                      setStage('home');
+                    });
+                  }}
+                >
+                  {resliceRanges.map((range, index) => (
+                    <div className="ts-drawer-row" key={index} onFocus={() => setActiveRange(index)}>
+                      {resliceRanges.length > 1 && <span className="ts-muted">第 {index + 1} 段</span>}
+                      <input
+                        aria-label={`第 ${index + 1} 段起点`}
+                        placeholder="起点 00:00"
+                        value={range.start}
+                        onChange={e => updateRange(index, 'start', e.target.value)}
+                      />
+                      <input
+                        aria-label={`第 ${index + 1} 段终点`}
+                        placeholder="终点 45:00"
+                        value={range.end}
+                        onChange={e => updateRange(index, 'end', e.target.value)}
+                      />
+                      {resliceRanges.length > 1 && (
+                        <button
+                          type="button"
+                          className="button ghost small danger-text"
+                          onClick={() => {
+                            setResliceRanges(previous => previous.filter((_, i) => i !== index));
+                            setActiveRange(Math.min(index, resliceRanges.length - 2));
+                          }}
+                        >
+                          删除
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <div className="ts-drawer-row">
+                    <button
+                      type="button"
+                      className="button small"
+                      disabled={busy}
+                      onClick={() => {
+                        setResliceRanges(previous => [...previous, emptyRange]);
+                        setActiveRange(resliceRanges.length);
+                      }}
+                    >
+                      + 添加一段
+                    </button>
+                    <button type="submit" className="button primary small" disabled={resliceDisabled}>
+                      开始按范围重切
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {drawer === 'transcript' && (
+              <div className="ts-drawer ts-transcript-drawer crystal-subpanel">
+                <div className="ts-drawer-head">
+                  <strong>整场逐字稿与手动补选</strong>
+                  <div className="ts-drawer-row">
+                    <input
+                      aria-label="搜索逐字稿"
+                      placeholder="查找关键词…"
+                      value={textQuery}
+                      onChange={e => { setTextQuery(e.target.value); setTextPage(0); }}
+                    />
+                    <button type="button" className="button ghost small" onClick={() => setDrawer(null)}>关闭</button>
+                  </div>
+                </div>
+                <form
+                  className="ts-drawer-row"
+                  onSubmit={event => {
+                    event.preventDefault();
+                    void perform(async () => {
+                      const candidate = await window.workbench.supplementTextJob(job.id, inputTime(startAt), inputTime(endAt));
+                      setJobs(await window.workbench.listTextJobs());
+                      setClipId(candidate.id);
+                      setDraft(null);
+                      setSelections([]);
+                      setDrawer(null);
+                    });
+                  }}
+                >
+                  <input aria-label="补选起点" placeholder="起点 00:00" value={startAt} onChange={e => setStartAt(e.target.value)} />
+                  <input aria-label="补选终点" placeholder="终点 05:00" value={endAt} onChange={e => setEndAt(e.target.value)} />
+                  <button type="submit" className="button primary small" disabled={busy || dirty || job.status === 'running' || !startAt || !endAt}>
+                    在此范围补选
+                  </button>
+                  <select
+                    value={transcriptTimeTarget}
+                    onChange={e => setTranscriptTimeTarget(e.target.value === 'reslice' ? 'reslice' : 'supplement')}
+                  >
+                    <option value="supplement">点选时间填入补选</option>
+                    <option value="reslice">点选时间填入重切第 {activeRange + 1} 段</option>
+                  </select>
+                </form>
+                <div className="ts-source-scroll">
+                  {filtered.slice(textPage * pageSize, (textPage + 1) * pageSize).map(unit => (
+                    <div className="ts-source-row" key={unit.id}>
+                      <span className="ts-time-code">{label(unit)}</span>
+                      <span className="ts-source-text">{unit.text}</span>
+                      <div className="ts-source-btns">
+                        <button type="button" className="ts-subtle-btn" onClick={() => setTranscriptTime('start', unit.startMs)}>设起点</button>
+                        <button type="button" className="ts-subtle-btn" onClick={() => setTranscriptTime('end', unit.endMs)}>设终点</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="ts-drawer-row">
+                  <button type="button" className="button small" disabled={textPage === 0} onClick={() => setTextPage(textPage - 1)}>上一页</button>
+                  <span className="ts-muted">{textPage + 1}/{pages} 页 · 共 {filtered.length} 段</span>
+                  <button type="button" className="button small" disabled={textPage + 1 >= pages} onClick={() => setTextPage(textPage + 1)}>下一页</button>
+                </div>
+              </div>
+            )}
+
+            {drawer === 'audit' && (
+              <div className="ts-drawer ts-audit-drawer crystal-subpanel">
+                <div className="ts-drawer-head">
+                  <strong>质量复审、初稿对比与交付记录</strong>
+                  <button type="button" className="button ghost small" onClick={() => setDrawer(null)}>关闭</button>
+                </div>
+                {job.qualityAudit && (
+                  <details open>
+                    <summary>
+                      本场质量复审（提名 {job.qualityAudit.proposed} 条 → 通过 {job.qualityAudit.approved} 条）
+                    </summary>
+                    <ul className="ts-audit-list">
+                      {job.qualityAudit.decisions.map((item, i) => (
+                        <li key={i}>
+                          <b>{item.round ? `${item.round} · ` : ''}{item.approved ? '通过' : '未通过'} · {item.name}</b>：{item.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+                {clip && comparison && (
+                  <details>
+                    <summary>模型初稿与当前稿对比</summary>
+                    <div className="text-comparison-grid">
+                      <div>
+                        <h4>模型初稿</h4>
+                        <p><b>{clip.initialEdit?.title}</b></p>
+                        {comparison.before.map((p, i) => <p key={i}>{p.text}</p>)}
+                      </div>
+                      <div>
+                        <h4>当前文字稿</h4>
+                        <p><b>{clip.title}</b></p>
+                        {comparison.after.map((p, i) => <p key={i}>{p.text}</p>)}
+                      </div>
+                    </div>
+                  </details>
+                )}
+                {!!job.deliveries?.length && (
+                  <details>
+                    <summary>飞书交付记录（{job.deliveries.length}）</summary>
+                    <ul className="ts-audit-list">
+                      {job.deliveries.map(d => (
+                        <li key={`${d.clipId}:${d.documentId}`}>
+                          {d.teacher}｜{d.title} · {new Date(d.exportedAt).toLocaleString('zh-CN')}
+                          {d.url && (
+                            <button type="button" className="ts-chip-link" onClick={() => void perform(() => window.workbench.openFeishuDocument(d.url!))}>
+                              打开文档
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+                {!!job.topicFeedbackUses?.length && (
+                  <details>
+                    <summary>本场反馈参考记录</summary>
+                    <ul className="ts-audit-list">
+                      {job.topicFeedbackUses.map((use, i) => (
+                        <li key={i}>{topicFeedbackStageLabels[use.stage]} · 带入 {use.feedback.length} 条反馈</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            )}
+
+            {/* Main Centered Editorial Canvas */}
+            {clip && job.status !== 'running' ? (
+              <div className="ts-canvas-scroll">
+                <div className="ts-canvas-inner" key={`${clip.id}:${editorTab}`}>
+                  {/* Pure Borderless Title + Quiet Metadata */}
+                  <div className="ts-title-block">
+                    <input
+                      className="ts-title-input"
+                      aria-label="交付标题"
+                      value={clip.title}
+                      maxLength={200}
+                      disabled={busy}
+                      onChange={event => change({ title: event.target.value })}
+                    />
+                    <div className="ts-meta-line">
+                      <span>{clip.title.trim().length} 字</span>
+                      <span>·</span>
+                      <span className="tabular-nums">
+                        原直播 {clipTime((activeTimeRange ?? clip.units[0]).startMs)}–{clipTime((activeTimeRange ?? clip.units.at(-1)!).endMs, true)}
+                      </span>
+                      <span>·</span>
+                      <span>{estimateSpokenLabel(totalChars)}（{totalChars} 字）</span>
+                      <span>·</span>
+                      <span className={dirty ? 'ts-dirty-label' : ''}>{dirty ? '有未保存修改' : '已保存'}</span>
+                    </div>
+                    {clip.titles.length > 0 && (
+                      <div className="ts-candidate-bar">
+                        <span className="ts-candidate-label">备选标题</span>
+                        <div className="ts-candidate-chips">
+                          {clip.titles.map(title => (
+                            <button
+                              type="button"
+                              key={title}
+                              disabled={busy}
+                              className={`ts-candidate-chip ${clip.title === title ? 'active' : ''}`}
+                              onClick={() => change({ title })}
+                            >
+                              {title}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* TAB 0: 划选原文 (Clean Ink Body + Mint Hook + Soft Gray Deleted Text) */}
+                  {editorTab === 'transcript' && (
+                    <div className="ts-transcript-stage">
+                      {(clip.hooks.length > 0 || hookPicks.length > 0) && (
+                        <div className="ts-candidate-bar ts-hook-candidates">
+                          {clip.hooks.length > 0 && (
+                            <>
+                              <span className="ts-candidate-label">备选开头</span>
+                              <div className="ts-candidate-chips">
+                                {clip.hooks.map((hook, i) => {
+                                  const hookText = textOf(unitFor(hook), hook);
+                                  const currentHookText = hookPicks.map(p => textOf(unitFor(p), p)).join('');
+                                  return (
+                                    <button
+                                      type="button"
+                                      key={i}
+                                      disabled={busy}
+                                      className={`ts-candidate-chip hook ${currentHookText === hookText ? 'active' : ''}`}
+                                      onClick={() => chooseHook(hook)}
+                                    >
+                                      {hookText}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </>
+                          )}
+                          {hookPicks.length > 0 && (
+                            <label className="ts-inline-check">
+                              <input
+                                type="checkbox"
+                                checked={clip.repeatHook}
+                                disabled={busy}
+                                onChange={event => setRepeat(event.target.checked)}
+                              />
+                              <span>开头在正文原位置也保留</span>
+                            </label>
+                          )}
+                        </div>
+                      )}
+                      <div className="ts-legend-row">
+                        <span>划选下方文字后在底部液态胶囊操作（支持跨多段划选、跳字拼开头、拆出独立段调序）</span>
+                        <div className="ts-legend-dots">
+                          <span><i className="lg-dot hook" />开头</span>
+                          <span><i className="lg-dot body" />保留正文</span>
+                          <span><i className="lg-dot drop" />未选/删去</span>
+                        </div>
+                      </div>
+                      <div
+                        className="ts-original"
+                        onMouseUp={event => {
+                          const next = selectionsInContainer(event.currentTarget, clip.units);
+                          if (next.length) setSelections(next);
+                          else setSelections([]);
+                        }}
+                        onKeyUp={event => {
+                          const next = selectionsInContainer(event.currentTarget, clip.units);
+                          setSelections(next);
+                        }}
+                      >
+                        {clip.units.map(unit => (
+                          <div className="ts-unit-row" key={unit.id}>
+                            <span className="ts-unit-time">{clipTime(unit.startMs)}</span>
+                            <p data-unit-id={unit.id} title={label(unit)} className="ts-original-line">
+                              {originalMarks(unit, clip, moved).map((m, i) => (
+                                <span className={m.className || 'ts-unpicked'} key={i}>{m.text}</span>
+                              ))}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* TAB 1: 通读成片 (Pure Teleprompter View + Direct Paragraph Reordering) */}
+                  {editorTab === 'readout' && (
+                    <div className="ts-readout-stage">
+                      {hookPicks.length > 0 && (
+                        <div className="ts-hook-quote">
+                          <span>开头钩子</span>
+                          <p>{hookPicks.map(pick => textOf(unitFor(pick), pick)).join(' … ')}</p>
+                        </div>
+                      )}
+                      <div className="ts-readout-body">
+                        {clip.body.length > 0 ? (
+                          clip.body.map((pick, i) => (
+                            <div
+                              className={`ts-readout-row ${moved.has(i) ? 'moved' : ''}`}
+                              key={`${pick.id}:${pick.ranges.map(([a, b]) => `${a}-${b}`).join(',')}`}
+                            >
+                              <p>{textOf(unitFor(pick), pick)}</p>
+                              {clip.body.length > 1 && (
+                                <div className="ts-readout-order" aria-label="调整段落顺序">
+                                  <button
+                                    type="button"
+                                    className="ts-order-icon-btn"
+                                    title="上移一段"
+                                    disabled={busy || i === 0}
+                                    onClick={() => move(i, -1)}
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="ts-order-icon-btn"
+                                    title="下移一段"
+                                    disabled={busy || i === clip.body.length - 1}
+                                    onClick={() => move(i, 1)}
+                                  >
+                                    ↓
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          ))
+                        ) : (
+                          <p className="ts-muted">尚未选中正文内容，可切回「划选原文」勾选保留句。</p>
+                        )}
+                      </div>
+
+                      <div className="ts-readout-tools">
+                        <button
+                          type="button"
+                          className="button small"
+                          disabled={busy || !sequence.length || !clip.title.trim()}
+                          onClick={() => void perform(async () => {
+                            await save();
+                            updateSaved(await window.workbench.reviewTextClip(job.id, clip.id));
+                          })}
+                        >
+                          用 DeepSeek 检查口播衔接
+                        </button>
+                        <span className="ts-muted ts-readout-hint">
+                          点每段右侧 ↑ ↓ 调顺序；如需调句内几个字，回「划选原文」划字后点「拆出独立段」
+                        </span>
+                      </div>
+
+                      {clip.review && (
+                        <div className="ts-review-box crystal-subpanel">
+                          <p><b>衔接检查结论：</b>{clip.review.summary}</p>
+                          {clip.review.issues.length > 0 && (
+                            <ol>
+                              {clip.review.issues.map((issue, i) => (
+                                <li key={i}>
+                                  <blockquote>
+                                    {sequence[issue.from - 1]?.text}
+                                    {issue.to !== issue.from && ` ｜ ${sequence[issue.to - 1]?.text}`}
+                                  </blockquote>
+                                  <span>{issue.why} {issue.suggestion}</span>
+                                </li>
+                              ))}
+                            </ol>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Unified Bottom AI Feedback Strip */}
+                  <div className="ts-bottom-strip">
+                    <div className="ts-strip-row">
+                      <div className="ts-strip-group">
+                        <span className="ts-muted">给 AI 反馈</span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className={`ts-pill-action ${topicVerdict === 'good' || qualityFeedback?.verdict === 'good' || (clip.confirmedFinal && finalVersionMatches(clip)) ? 'active' : ''}`}
+                          onClick={() => {
+                            setTopicVerdict(prev => (prev === 'good' ? null : 'good'));
+                            setTopicReason(
+                              clip.confirmedFinal?.note
+                              || (qualityFeedback?.verdict === 'good' ? qualityFeedback.reason : ''),
+                            );
+                            setAlsoCollectShortExample(false);
+                            setFeedbackMessage('');
+                          }}
+                        >
+                          {clip.confirmedFinal && finalVersionMatches(clip)
+                            ? `值得做 · 已记住改法 v${clip.confirmedFinal.revision}`
+                            : '值得做（记住改法）'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className={`ts-pill-action ${topicVerdict === 'bad' || qualityFeedback?.verdict === 'bad' ? 'active' : ''}`}
+                          onClick={() => {
+                            setTopicVerdict(prev => (prev === 'bad' ? null : 'bad'));
+                            setTopicReason(qualityFeedback?.verdict === 'bad' ? qualityFeedback.reason : '');
+                            setAlsoCollectShortExample(false);
+                            setFeedbackMessage('');
+                          }}
+                        >
+                          不值得做
+                        </button>
+                        <select
+                          className="ts-pill-select"
+                          aria-label="其他未采用原因"
+                          value={topicVerdict && !['good', 'bad'].includes(topicVerdict) ? topicVerdict : ''}
+                          disabled={busy}
+                          onChange={e => {
+                            const verdict = (e.target.value || null) as TextTopicVerdict | null;
+                            setTopicVerdict(verdict);
+                            setTopicReason(dispositionFeedback?.verdict === verdict ? dispositionFeedback.reason : '');
+                            setAlsoCollectShortExample(false);
+                            setFeedbackMessage('');
+                          }}
+                        >
+                          <option value="">其他原因…</option>
+                          <option value="incomplete">原话没讲完整</option>
+                          <option value="duplicate">已做过/重复</option>
+                          <option value="deferred">暂不采用</option>
+                        </select>
+                        {(qualityFeedback || dispositionFeedback || (clip.confirmedFinal && clip.confirmedFinal.status !== 'withdrawn')) && (
+                          <button
+                            type="button"
+                            className="ts-subtle-btn"
+                            disabled={busy}
+                            onClick={() => void perform(async () => {
+                              if (qualityFeedback || dispositionFeedback) {
+                                updateTopicFeedback(await window.workbench.clearTextTopicFeedback(job.id, clip.id));
+                              }
+                              if (clip.confirmedFinal && clip.confirmedFinal.status !== 'withdrawn') {
+                                updateSaved(await window.workbench.withdrawTextFinal(job.id, clip.id));
+                              }
+                              setFeedbackMessage('');
+                            })}
+                          >
+                            清除反馈
+                          </button>
+                        )}
+                      </div>
+                      {!clip.confirmedFinal && clip.learning && clip.initialEdit && JSON.stringify(clip.initialEdit) !== JSON.stringify(clip.learning.edit) && (
+                        <span className="ts-muted ts-readout-hint">已随飞书导出自动记住改法</span>
+                      )}
+                    </div>
+
+                    {/* Saved feedback summary line */}
+                    {(qualityFeedback || dispositionFeedback) && !topicVerdict && (
+                      <div className="ts-saved-fb-line">
+                        {qualityFeedback && <span><b>{topicVerdictLabels[qualityFeedback.verdict]}：</b>{qualityFeedback.reason}</span>}
+                        {dispositionFeedback && <span><b>{topicVerdictLabels[dispositionFeedback.verdict]}：</b>{dispositionFeedback.reason}</span>}
+                      </div>
+                    )}
+
+                    {/* Unified feedback inline form */}
+                    {topicVerdict && (
+                      <form
+                        className="ts-inline-pop column crystal-subpanel"
+                        onSubmit={e => {
+                          e.preventDefault();
+                          const reason = topicReason.trim();
+                          if (topicVerdict !== 'good' && !reason) return;
+                          if (busy) return;
+                          void perform(async () => {
+                            let latestClip = clip;
+                            if (topicVerdict === 'good') {
+                              const savedClip = await save();
+                              if (savedClip) latestClip = savedClip;
+                              const noteText = reason || '值得做，按当前改法沉淀';
+                              const rated = await window.workbench.rateTextTopic(job.id, clip.id, 'good', noteText);
+                              updateTopicFeedback(rated);
+                              let remembered = false;
+                              if (job.teacher && latestClip.body.length > 0 && latestClip.initialEdit) {
+                                const confirmed = await window.workbench.confirmTextFinal(job.id, clip.id, reason, {
+                                  title: latestClip.title,
+                                  hook: latestClip.hook,
+                                  ...(latestClip.hookPicks?.length ? { hookPicks: latestClip.hookPicks } : {}),
+                                  repeatHook: latestClip.repeatHook,
+                                  body: latestClip.body,
+                                });
+                                updateSaved(confirmed);
+                                remembered = true;
+                              }
+                              if (alsoCollectShortExample && job.teacher && latestClip.title.trim()) {
+                                const hookText = allHookPicks(latestClip).map(pick => textOf(unitFor(pick), pick)).join(' ').trim();
+                                const excerpt = readingOrder(latestClip).map(part => part.text).join('').slice(0, 320);
+                                await window.workbench.addShortExampleFromClip({
+                                  teacherName: job.teacher,
+                                  kind: 'positive',
+                                  title: latestClip.title.trim(),
+                                  hook: hookText || undefined,
+                                  excerpt,
+                                  note: reason || undefined,
+                                  sourceLabel: job.name ? `工作台收录（${job.name}）` : '工作台选稿收录',
+                                });
+                                await onAccountsChanged?.();
+                              }
+                              setFeedbackMessage(
+                                remembered
+                                  ? (alsoCollectShortExample && job.teacher
+                                    ? `已记录「值得做 ＋ 本次改法」，并收进「${job.teacher}」精选短例库。`
+                                    : '已记录「值得做」，并记住本次标题、开头与正文的改法对比。')
+                                  : (!job.teacher
+                                    ? '已记录「值得做」（补充老师姓名后即可同步记住该老师的改法）。'
+                                    : '已记录「值得做」。'),
+                              );
+                            } else {
+                              const rated = await window.workbench.rateTextTopic(job.id, clip.id, topicVerdict, reason);
+                              updateTopicFeedback(rated);
+                              if (topicVerdict === 'bad' && alsoCollectShortExample && job.teacher && clip.title.trim()) {
+                                const hookText = allHookPicks(clip).map(pick => textOf(unitFor(pick), pick)).join(' ').trim();
+                                const excerpt = sequence.map(part => part.text).join('').slice(0, 320);
+                                await window.workbench.addShortExampleFromClip({
+                                  teacherName: job.teacher,
+                                  kind: 'negative',
+                                  title: clip.title.trim(),
+                                  hook: hookText || undefined,
+                                  excerpt,
+                                  note: reason,
+                                  sourceLabel: job.name ? `工作台收录（${job.name}）` : '工作台选稿收录',
+                                });
+                                await onAccountsChanged?.();
+                                setFeedbackMessage(`已保存反馈，并收进「${job.teacher}」反例短例库。`);
+                              }
+                            }
+                            setTopicVerdict(null);
+                            setTopicReason('');
+                            setAlsoCollectShortExample(false);
+                          });
+                        }}
+                      >
+                        <div className="ts-drawer-row">
+                          <input
+                            autoFocus
+                            aria-label="反馈原因"
+                            placeholder={
+                              topicVerdict === 'good'
+                                ? '选填：写一句为什么值得做或为什么这么改（不填也能直接提交）'
+                                : `写下「${topicVerdictLabels[topicVerdict]}」的具体原因（例如：只有报分数，没有讲怎么选）`
+                            }
+                            maxLength={800}
+                            value={topicReason}
+                            onChange={e => setTopicReason(e.target.value)}
+                          />
+                          <button
+                            type="submit"
+                            className="button primary small"
+                            disabled={busy || (topicVerdict !== 'good' && !topicReason.trim())}
+                          >
+                            {topicVerdict === 'good' ? '确认反馈' : '保存反馈'}
+                          </button>
+                          <button
+                            type="button"
+                            className="button ghost small"
+                            onClick={() => { setTopicVerdict(null); setTopicReason(''); setAlsoCollectShortExample(false); }}
+                          >
+                            取消
+                          </button>
+                        </div>
+                        {(topicVerdict === 'good' || topicVerdict === 'bad') && job.teacher && sequence.length > 0 && (
+                          <label className="ts-inline-check" style={{ marginLeft: 0 }}>
+                            <input
+                              type="checkbox"
+                              checked={alsoCollectShortExample}
+                              disabled={busy}
+                              onChange={e => setAlsoCollectShortExample(e.target.checked)}
+                            />
+                            <span>
+                              {topicVerdict === 'good'
+                                ? `同时收进「${job.teacher}」精选短例库（正例）`
+                                : `同时收进「${job.teacher}」精选短例库（反例避坑）`}
+                            </span>
+                          </label>
+                        )}
+                      </form>
+                    )}
+
+                    {feedbackMessage && <p className="ts-saved-fb-line ok" role="status">{feedbackMessage}</p>}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="ts-canvas-empty">
+                <p>{job.status === 'running' ? (job.message || '正在后台生成文字候选…') : (job.message || '请选择左侧一条候选开始改稿')}</p>
+              </div>
+            )}
+
+            {/* Morphing Floating Liquid Glass Capsule Dock */}
+            {clip && job.status !== 'running' && (
+              <div className="ts-dock-wrap">
+                <div className={`ts-liquid-dock crystal-capsule ${selections.length > 0 && editorTab === 'transcript' ? 'expanded' : 'compact'}`}>
+                  {selections.length > 0 && editorTab === 'transcript' ? (
+                    <>
+                      <span className="ts-dock-badge">
+                        已选 {selectedCharCount} 字{selections.length > 1 ? `（跨 ${selections.length} 段）` : ''}
+                      </span>
+                      <span className="ts-dock-sep" />
+                      <button type="button" className="ts-dock-btn hook" disabled={busy} onClick={() => applyHook('replace')}>
+                        设为开头
+                      </button>
+                      <button type="button" className="ts-dock-btn" disabled={busy} onClick={() => applyHook('append')}>
+                        追加开头
+                      </button>
+                      {hookPicks.length > 0 && (
+                        <button
+                          type="button"
+                          className="ts-dock-btn muted"
+                          disabled={busy}
+                          onClick={() => applyHook('remove', selectionTouchesHook ? selections : [])}
+                        >
+                          {selectionTouchesHook ? '取消选中开头' : '清空开头'}
+                        </button>
+                      )}
+                      <button type="button" className="ts-dock-btn" disabled={busy} onClick={() => mark(true)}>
+                        正文保留
+                      </button>
+                      <button type="button" className="ts-dock-btn" disabled={busy} onClick={() => splitSelected()}>
+                        拆出独立段
+                      </button>
+                      <button type="button" className="ts-dock-btn muted" disabled={busy} onClick={() => mark(false)}>
+                        移出删去
+                      </button>
+                      <span className="ts-dock-sep" />
+                    </>
+                  ) : (
+                    <>
+                      <span className="ts-dock-status">
+                        {dirty ? '有未保存修改' : `${estimateSpokenLabel(totalChars)} · 已保存`}
+                      </span>
+                      {hookPicks.length > 0 && editorTab === 'transcript' && (
+                        <button
+                          type="button"
+                          className="ts-dock-btn muted"
+                          disabled={busy}
+                          onClick={() => applyHook('remove', [])}
+                        >
+                          清空开头
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  {dirty && (
+                    <button
+                      type="button"
+                      className="ts-dock-btn muted"
+                      disabled={busy}
+                      onClick={() => { setDraft(saved ?? null); setDirty(false); setSelections([]); }}
+                    >
+                      撤销
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ts-dock-save"
+                    disabled={busy || !dirty || !clip.title.trim()}
+                    onClick={() => void perform(save)}
+                  >
+                    保存改稿
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
-        <dialog ref={exportDialog} className="text-export-dialog" onCancel={event => { if (busy) event.preventDefault(); }}>
-          <form onSubmit={event => { event.preventDefault(); void perform(async () => {
-            await save();
-            setExported(await window.workbench.exportTextClip(job!.id, clip.id, feishuFolder, teacher));
-            exportDialog.current?.close();
-            setJobs(await window.workbench.listTextJobs());
-            setLearning(await window.workbench.getTextLearningSummary());
-            setDestinations(await window.workbench.getTextExportDestinations());
-          }); }}>
+      )}
+
+      {/* Feishu Export Native Crystal Dialog */}
+      <dialog ref={exportDialog} className="text-export-dialog crystal-dialog" onCancel={event => { if (busy) event.preventDefault(); }}>
+        {clip && job && (
+          <form
+            onSubmit={event => {
+              event.preventDefault();
+              void perform(async () => {
+                await save();
+                setExported(await window.workbench.exportTextClip(job.id, clip.id, feishuFolder, teacher));
+                exportDialog.current?.close();
+                setJobs(await window.workbench.listTextJobs());
+                setDestinations(await window.workbench.getTextExportDestinations());
+              });
+            }}
+          >
             <h2>导出到飞书</h2>
-            <label>直播老师姓名（必填）<input autoFocus aria-label="直播老师姓名" list="text-replay-teachers" required maxLength={40} value={teacher} disabled={busy} onChange={event => {
-              setTeacher(event.target.value); setFeishuFolder(destinations[event.target.value.trim()] ?? '');
-            }} /></label>
-            <label>飞书交付位置（可选）<input aria-label="飞书交付文件夹" placeholder="文档、知识库文档或云盘文件夹链接；留空新建" value={feishuFolder} disabled={busy} onChange={event => setFeishuFolder(event.target.value)} /></label>
-            <p className="text-status">{/\/(?:wiki|docx)\//.test(feishuFolder)
-              ? '追加到已有文档，按导入日期归档并自动续接切片编号'
-              : `新文档：${teacher.trim() || '老师姓名'}｜${clip.title}`}</p>
-            {error && <p className="text-error" role="alert">{error}</p>}
-            <div className="text-controls"><button type="button" className="button" disabled={busy} onClick={() => { exportDialog.current?.close(); setError(''); }}>取消</button>
-              <button className="button primary" disabled={busy || !teacher.trim()}>{busy ? '正在导出…' : '确认导出'}</button></div>
+            <label>
+              直播老师姓名（必填）
+              <input
+                autoFocus
+                aria-label="直播老师姓名"
+                list="text-replay-teachers"
+                required
+                maxLength={40}
+                value={teacher}
+                disabled={busy}
+                onChange={event => {
+                  setTeacher(event.target.value);
+                  setFeishuFolder(destinations[event.target.value.trim()] ?? '');
+                }}
+              />
+            </label>
+            <label>
+              飞书交付位置（可选）
+              <input
+                aria-label="飞书交付文件夹"
+                placeholder="文档、知识库文档或云盘文件夹链接；留空新建"
+                value={feishuFolder}
+                disabled={busy}
+                onChange={event => setFeishuFolder(event.target.value)}
+              />
+            </label>
+            <p className="ts-muted">
+              {/\/(?:wiki|docx)\//.test(feishuFolder)
+                ? '追加到已有文档，按导入日期归档并自动续接切片编号，同时自动写入排期表与表现明细文字稿。'
+                : `新文档：${teacher.trim() || '老师姓名'}｜${clip.title}（同时自动写入排期表与表现明细文字稿）`}
+            </p>
+            {error && <p className="ts-banner error" role="alert">{error}</p>}
+            <div className="ts-dialog-actions">
+              <button type="button" className="button ghost" disabled={busy} onClick={() => { exportDialog.current?.close(); setError(''); }}>
+                取消
+              </button>
+              <button type="submit" className="ts-primary-cta small" disabled={busy || !teacher.trim()}>
+                {busy ? '正在导出…' : '确认导出'}
+              </button>
+            </div>
           </form>
-        </dialog>
-        {feishuMessage && <p className="text-status" role="status">{feishuMessage}</p>}
-        {exported && <div className="text-controls">
-          <p role="status">飞书文档已生成</p>
-          {exported.url ? <>
-            <input aria-label="飞书文档链接" readOnly value={exported.url} onFocus={event => event.currentTarget.select()} />
-            <button className="button" disabled={busy} onClick={() => void perform(() => window.workbench.openFeishuDocument(exported.url!))}>打开飞书文档</button>
-          </> : <p className="text-status">未取到文档链接，可在导出文件夹按标题查找。文档编号 {exported.documentId}</p>}
-        </div>}
-      </section>
-      <h2>原文标注</h2>
-      <p className="text-status">选中同一段内的原话再操作。绿色为开头，紫色为正文，黄色加下划线为移出。移动后的正文顺序可在上方查看。</p>
-      <div className="text-controls text-marker">
-        <span>{selection ? clip.units.find(unit => unit.id === selection.id)?.text.slice(...selection.range) : '尚未选择原话'}</span>
-        <button className="button small" disabled={busy || !selection} onClick={() => mark(true)}>正文保留</button>
-        <button className="button small" disabled={busy || !selection} onClick={() => mark(false)}>取消正文高亮</button>
-        <button className="button small" disabled={busy || !selection} onClick={() => { if (selection) chooseHook({ id: selection.id, ranges: [selection.range] }); setSelection(null); }}>设为开头</button>
-        <button className="button small" disabled={busy || !clip.hook} onClick={() => change({ hook: null, repeatHook: false })}>取消开头</button>
-      </div>
-      <div className="text-original">{clip.units.map(unit => <p key={unit.id} title={label(unit)} onMouseUp={event => {
-        const range = selectionIn(event.currentTarget); if (range) setSelection({ id: unit.id, range });
-      }} onKeyUp={event => { const range = selectionIn(event.currentTarget); if (range) setSelection({ id: unit.id, range }); }}>
-        {originalMarks(unit, clip, moved).map((mark, i) => <span className={mark.className} key={i}>{mark.text}</span>)}
-      </p>)}</div>
-      {clip.notes.length > 0 && <details><summary>转写备注</summary><ul>{clip.notes.map((note, i) => <li key={i}>{note}</li>)}</ul></details>}
-    </div>}
-  </section>;
+        )}
+      </dialog>
+    </section>
+  );
 }

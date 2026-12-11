@@ -21,8 +21,10 @@ const api: WorkbenchApi = {
   saveTextClip: (jobId, clipId, edit) => ipcRenderer.invoke('text:save', jobId, clipId, edit),
   reviewTextClip: (jobId, clipId) => ipcRenderer.invoke('text:review', jobId, clipId),
   syncTextClip: (jobId, clipId) => ipcRenderer.invoke('text:sync', jobId, clipId),
+  syncTextClipBitable: (jobId, clipId) => ipcRenderer.invoke('text:sync-bitable', jobId, clipId),
   exportTextClip: (jobId, clipId, folder, teacher) => ipcRenderer.invoke('text:export', jobId, clipId, folder, teacher),
   connectFeishuDocument: () => ipcRenderer.invoke('text:connect-feishu'),
+  cancelFeishuConnect: () => ipcRenderer.invoke('feishu:cancel-connect'),
   openFeishuDocument: url => ipcRenderer.invoke('text:open-feishu-document', url),
   openTextSource: jobId => ipcRenderer.invoke('text:open-source', jobId),
   getSnapshot: () => ipcRenderer.invoke("snapshot:get"),
@@ -32,6 +34,19 @@ const api: WorkbenchApi = {
     ipcRenderer.invoke("accounts:learn-samples", { accountId, samplePaths }),
   deleteAccount: (id) => ipcRenderer.invoke("accounts:delete", id),
   selectFiles: (options) => ipcRenderer.invoke("files:select", options),
+  getGlobalRules: () => ipcRenderer.invoke("rules:get-global"),
+  saveGlobalRules: (input) => ipcRenderer.invoke("rules:save-global", input),
+  rollbackGlobalRules: (version) => ipcRenderer.invoke("rules:rollback-global", version),
+  saveTeacherRuleProfile: (input) => ipcRenderer.invoke("rules:save-teacher", input),
+  rollbackTeacherRuleVersion: (accountId, version) => ipcRenderer.invoke("rules:rollback-teacher", accountId, version),
+  listTeacherFeedbacks: (targetId) => ipcRenderer.invoke("rules:list-feedbacks", targetId),
+  toggleFeedbackMuted: (targetId, feedbackKey, muted) =>
+    ipcRenderer.invoke("rules:toggle-feedback-muted", targetId, feedbackKey, muted),
+  distillFeedbackProposals: (targetId) => ipcRenderer.invoke("rules:distill-feedback", targetId),
+  importExternalProposal: (input) => ipcRenderer.invoke("rules:import-external", input),
+  applyRuleProposalBatch: (input) => ipcRenderer.invoke("rules:apply-proposal", input),
+  dismissRuleProposalBatch: (targetId, batchId) => ipcRenderer.invoke("rules:dismiss-proposal", targetId, batchId),
+  addShortExampleFromClip: (input) => ipcRenderer.invoke("rules:add-short-example", input),
   createTask: (input) => ipcRenderer.invoke("tasks:create", input),
   attachTaskFiles: (input) => ipcRenderer.invoke("tasks:attach-files", input),
   importBatch: (csvPath) => ipcRenderer.invoke("tasks:import-batch", csvPath),
@@ -72,9 +87,24 @@ const api: WorkbenchApi = {
   getFeishuStatus: () => ipcRenderer.invoke("feishu:status"),
   connectFeishu: () => ipcRenderer.invoke("feishu:connect"),
   disconnectFeishu: () => ipcRenderer.invoke("feishu:disconnect"),
-  testFeishuUpdateFolder: () => ipcRenderer.invoke("feishu:test-folder"),
+  getFeishuBitableTargets: () => ipcRenderer.invoke("feishu:get-bitable-targets"),
+  saveFeishuBitableTargets: (input) => ipcRenderer.invoke("feishu:save-bitable-targets", input),
+  getFeishuReplayWatchState: () => ipcRenderer.invoke("feishu-watch:state"),
+  setFeishuReplayWatchEnabled: (enabled) => ipcRenderer.invoke("feishu-watch:set-enabled", enabled),
+  addFeishuReplayWatchSource: (input) => ipcRenderer.invoke("feishu-watch:add-source", input),
+  updateFeishuReplayWatchSource: (input) => ipcRenderer.invoke("feishu-watch:update-source", input),
+  removeFeishuReplayWatchSource: (id) => ipcRenderer.invoke("feishu-watch:remove-source", id),
+  syncFeishuReplayWatchNow: () => ipcRenderer.invoke("feishu-watch:sync-now"),
+  importLatestFromFeishuWatchSource: (id) => ipcRenderer.invoke("feishu-watch:import-latest", id),
   installUpdate: (request) => ipcRenderer.invoke("updates:install", request),
-  publishUpdate: (notes) => ipcRenderer.invoke("updates:publish", notes),
+  openExternalUrl: (url) => ipcRenderer.invoke("shell:open-external", url),
+  onUpdateDownloadProgress: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) => {
+      listener(progress);
+    };
+    ipcRenderer.on("updates:download-progress", wrapped);
+    return () => ipcRenderer.removeListener("updates:download-progress", wrapped);
+  },
 };
 
 contextBridge.exposeInMainWorld("workbench", api);

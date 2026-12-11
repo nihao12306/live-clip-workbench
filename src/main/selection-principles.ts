@@ -1,5 +1,4 @@
 import type { AccountProfile, SampleLearningProfile } from "../shared/types";
-import { usesAdmissionsReviewPreset } from "../shared/constants";
 import {
   hasTopicSignal,
   isLowInformationPhrase,
@@ -209,7 +208,7 @@ export function assessSelectionPrinciples(
       recallBonus,
     };
   }
-  if (!isZengTeacherSelectionAccount(account) && !usesAdmissionsReviewPreset(account.selectionPrinciples)) {
+  if (!isZengTeacherSelectionAccount(account)) {
     return { accepted: true, score: 0, blockers: [], advisories: [], labels: 0, recallBonus: 0 };
   }
   const decision = /(?:怎么选|如何选|选哪个|值得(?:报|读|选)|能不能|要不要|适不适合|是否|为什么|怎么办|怎么填|报考|志愿|就业|升学|适合谁|不适合|还是|VS|冲|稳|保|走|读医|读工科)/iu.test(text);

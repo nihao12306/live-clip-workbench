@@ -1,17 +1,18 @@
-import { ADMISSIONS_REVIEW_PRESET, usesAdmissionsReviewPreset } from "../src/shared/constants";
 import { describe, expect, it } from "vitest";
 import {
   assessSelectionPrinciples,
+  isZengTeacherSelectionAccount,
+  ZENG_TEACHER_SELECTION_PRINCIPLES,
 } from "../src/main/selection-principles";
 
 const account = {
-  name: "示例账号甲",
-  selectionPrinciples: ADMISSIONS_REVIEW_PRESET,
+  name: "锐意升学曾老师广东",
+  selectionPrinciples: ZENG_TEACHER_SELECTION_PRINCIPLES,
 };
 
-describe("升学决策选题预设", () => {
-  it("启用升学预设并放行完整的决策型话题", () => {
-    expect(usesAdmissionsReviewPreset(account.selectionPrinciples)).toBe(true);
+describe("曾老师内容选题原则", () => {
+  it("绑定曾老师账号并放行完整的决策型话题", () => {
+    expect(isZengTeacherSelectionAccount(account)).toBe(true);
     const result = assessSelectionPrinciples(
       account,
       "广东595—625分的孩子，华工国际和南科大怎么选？",
@@ -33,7 +34,7 @@ describe("升学决策选题预设", () => {
     expect(result.blockers.length).toBeGreaterThan(0);
   });
 
-  it("普通账号不被升学预设评分误伤", () => {
+  it("普通账号不被曾老师专属评分误伤", () => {
     const result = assessSelectionPrinciples(
       { name: "林老师", selectionPrinciples: "" },
       "一个成熟话题",

@@ -110,6 +110,7 @@ export interface SampleLearningReport {
 export interface AccountProfile {
   id: string;
   name: string;
+  aliases?: string[];
   vertical: string;
   audience: string;
   persona: string;
@@ -127,8 +128,12 @@ export interface AccountProfile {
   sampleTranscript?: string;
   /** Local sample-learning audit: what was read and by which local source. */
   sampleLearning?: SampleLearningState;
-  /** Account-specific topic selection rules. */
+  /**
+   * Account-specific topic selection rules. Kept synced with ruleConfig for compatibility.
+   */
   selectionPrinciples?: string;
+  /** Structured teacher rules, short examples, upgrade proposals & version history (Module 3). */
+  ruleConfig?: import("./teacher-rules").TeacherRuleConfig;
   fillerWords?: string[];
   platformSafeAreas?: Partial<Record<Platform, SafeAreaPreset>>;
   subtitleTemplate: SubtitleTemplate;
@@ -474,47 +479,33 @@ export interface AppSettings {
   updateManifestPath?: string;
 }
 
+export interface UpdateDownloadProgress {
+  fileName: string;
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
 export interface UpdateInfo {
   currentVersion: string;
   platform: "win32" | "darwin";
+  architecture?: string;
   available: boolean;
-  source?: "local" | "feishu" | "github";
+  source?: "github";
   version?: string;
-  installerPath?: string;
   githubAssetId?: number;
-  feishuFileToken?: string;
+  releaseUrl?: string;
+  installHint?: string;
+  installerPath?: string;
   installerFileName?: string;
   installerSize?: number;
-  installerSha256?: string;
-  feishuFileChunks?: UpdateFileChunk[];
   notes?: string;
   message: string;
 }
 
-export interface UpdateFileChunk {
-  fileName: string;
-  token: string;
-  size: number;
-  sha256?: string;
-}
-
-export interface UpdatePublishResult {
-  version: string;
-  source: "local" | "feishu";
-  manifestPath?: string;
-  targetDirectory?: string;
-  files: string[];
-  warnings: string[];
-}
-
 export interface UpdateInstallRequest {
-  installerPath?: string;
   githubAssetId?: number;
-  feishuFileToken?: string;
-  installerFileName?: string;
-  installerSize?: number;
-  installerSha256?: string;
-  feishuFileChunks?: UpdateFileChunk[];
+  installerPath?: string;
 }
 
 export interface FeishuConnectionInfo {
@@ -639,7 +630,68 @@ export interface ExportResult {
   packages: PlatformPackage[];
 }
 
-export type TextFeishuExport = { documentId: string; url?: string; cutNumber?: number; importDate?: string; formatVersion?: number };
+export type TextFeishuExport = {
+  documentId: string;
+  url?: string;
+  cutNumber?: number;
+  importDate?: string;
+  formatVersion?: number;
+  bitableSync?: {
+    scheduleSynced: boolean;
+    transcriptSynced: boolean;
+    message: string;
+  };
+};
+
+export interface FeishuBitableTargetSpec {
+  appToken: string;
+  tableId: string;
+  tableName?: string;
+  url?: string;
+  enabled?: boolean;
+}
+
+export interface FeishuBitableTargetsState {
+  schedule: FeishuBitableTargetSpec & { isDefault: boolean };
+  performance: FeishuBitableTargetSpec & { isDefault: boolean };
+}
+
+export interface FeishuReplayWatchSource {
+  id: string;
+  url: string;
+  appToken?: string;
+  tableId?: string;
+  name: string;
+  teacher?: string;
+  enabled: boolean;
+  initialized: boolean;
+  baselineCount: number;
+  seenCount: number;
+  lastCheckedAt?: string;
+  lastImportedAt?: string;
+  lastImportedCount?: number;
+  lastError?: string;
+}
+
+export interface FeishuReplayWatchState {
+  enabled: boolean;
+  pollIntervalMinutes: number;
+  checking: boolean;
+  pendingCount: number;
+  lastCheckedAt?: string;
+  lastMessage?: string;
+  sources: FeishuReplayWatchSource[];
+}
+
+export interface FeishuReplaySyncResult {
+  checkedSources: number;
+  initializedSources: number;
+  queuedCount: number;
+  startedCount: number;
+  errors: string[];
+  message: string;
+  state: FeishuReplayWatchState;
+}
 
 export interface WorkbenchApi {
   listTextJobs(): Promise<import('./text-selection').TextJob[]>;
@@ -661,8 +713,10 @@ export interface WorkbenchApi {
   saveTextClip(jobId: string, clipId: string, edit: import('./text-selection').TextEdit): Promise<import('./text-selection').TextClip>;
   reviewTextClip(jobId: string, clipId: string): Promise<import('./text-selection').TextClip>;
   syncTextClip(jobId: string, clipId: string): Promise<void>;
+  syncTextClipBitable(jobId: string, clipId: string): Promise<{ scheduleSynced: boolean; transcriptSynced: boolean; message: string }>;
   exportTextClip(jobId: string, clipId: string, folder: string, teacher: string): Promise<TextFeishuExport>;
   connectFeishuDocument(): Promise<FeishuConnectionInfo>;
+  cancelFeishuConnect(): Promise<void>;
   openFeishuDocument(url: string): Promise<void>;
   openTextSource(jobId: string): Promise<void>;
   getSnapshot(): Promise<DashboardSnapshot>;
@@ -673,9 +727,45 @@ export interface WorkbenchApi {
   learnAccountSamples(accountId: string, samplePaths?: string[]): Promise<SampleLearningReport>;
   deleteAccount(id: string): Promise<void>;
   selectFiles(options: {
-    type: "video" | "transcript" | "media" | "binary" | "csv" | "directory";
+    type: "video" | "transcript" | "media" | "binary" | "csv" | "directory" | "document";
     multiple?: boolean;
   }): Promise<string[]>;
+  getGlobalRules(): Promise<import("./teacher-rules").GlobalRuleProfile>;
+  saveGlobalRules(input: {
+    snapshot: import("./teacher-rules").TeacherRuleSnapshot;
+    summary?: string;
+  }): Promise<import("./teacher-rules").GlobalRuleProfile>;
+  rollbackGlobalRules(version: number): Promise<import("./teacher-rules").GlobalRuleProfile>;
+  saveTeacherRuleProfile(input: {
+    accountId?: string;
+    snapshot: import("./teacher-rules").TeacherRuleSnapshot;
+    summary?: string;
+  }): Promise<AccountProfile>;
+  rollbackTeacherRuleVersion(accountId: string, version: number): Promise<AccountProfile>;
+  listTeacherFeedbacks(targetId: string): Promise<import("./teacher-rules").TeacherFeedbackEntry[]>;
+  toggleFeedbackMuted(targetId: string, feedbackKey: string, muted: boolean): Promise<void>;
+  distillFeedbackProposals(targetId: string): Promise<import("./teacher-rules").TeacherRuleProposalBatch>;
+  importExternalProposal(input: {
+    targetId: string;
+    rawText?: string;
+    filePath?: string;
+    sourceLabel?: string;
+  }): Promise<import("./teacher-rules").TeacherRuleProposalBatch>;
+  applyRuleProposalBatch(input: {
+    targetId: string;
+    batchId: string;
+    changes: import("./teacher-rules").TeacherRuleProposalChange[];
+  }): Promise<AccountProfile | import("./teacher-rules").GlobalRuleProfile>;
+  dismissRuleProposalBatch(targetId: string, batchId: string): Promise<void>;
+  addShortExampleFromClip(input: {
+    teacherName: string;
+    kind: "positive" | "negative";
+    title: string;
+    hook?: string;
+    excerpt: string;
+    note?: string;
+    sourceLabel?: string;
+  }): Promise<AccountProfile>;
   createTask(input: CreateTaskInput): Promise<ClipTask>;
   attachTaskFiles(input: {
     taskId: string;
@@ -723,8 +813,22 @@ export interface WorkbenchApi {
   getFeishuStatus(): Promise<FeishuConnectionInfo>;
   connectFeishu(): Promise<FeishuConnectionInfo>;
   disconnectFeishu(): Promise<FeishuConnectionInfo>;
-  testFeishuUpdateFolder(): Promise<FeishuFolderSetupResult>;
+  getFeishuBitableTargets(): Promise<FeishuBitableTargetsState>;
+  saveFeishuBitableTargets(input: {
+    scheduleUrl?: string;
+    performanceUrl?: string;
+    disablePerformance?: boolean;
+    reset?: boolean;
+  }): Promise<FeishuBitableTargetsState>;
+  getFeishuReplayWatchState(): Promise<FeishuReplayWatchState>;
+  setFeishuReplayWatchEnabled(enabled: boolean): Promise<FeishuReplayWatchState>;
+  addFeishuReplayWatchSource(input: { url: string; teacher?: string }): Promise<FeishuReplayWatchState>;
+  updateFeishuReplayWatchSource(input: { id: string; teacher?: string; enabled?: boolean }): Promise<FeishuReplayWatchState>;
+  removeFeishuReplayWatchSource(id: string): Promise<FeishuReplayWatchState>;
+  syncFeishuReplayWatchNow(): Promise<FeishuReplaySyncResult>;
+  importLatestFromFeishuWatchSource(id: string): Promise<FeishuReplaySyncResult>;
   checkForUpdate(): Promise<UpdateInfo>;
   installUpdate(request: UpdateInstallRequest): Promise<void>;
-  publishUpdate(notes?: string): Promise<UpdatePublishResult>;
+  openExternalUrl(url: string): Promise<void>;
+  onUpdateDownloadProgress(listener: (progress: UpdateDownloadProgress) => void): () => void;
 }

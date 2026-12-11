@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { movedTextIds, originalMarks, readingOrder, TEXT_PROMPT_VERSION, TEXT_RULE_VERSION } from '../shared/text-selection';
+import { movedBodyIndices, originalMarks, readingOrder, TEXT_PROMPT_VERSION, TEXT_RULE_VERSION } from '../shared/text-selection';
 import type { TextClip } from '../shared/text-selection';
 import type { DatabaseService } from './database';
 import type { FeishuDriveService, FeishuTextBlock, FeishuTextStyle } from './feishu-drive';
@@ -24,7 +24,7 @@ export function finalDeliverySnapshot(clip: TextClip, teacher: string) {
   const playback = readingOrder(draft);
   if (!playback.length) throw new Error('定稿没有可交付的口播');
   const clean = playback.map(part => part.text).join('');
-  const moved = movedTextIds(draft);
+  const moved = movedBodyIndices(draft);
   const source = clip.units.filter(unit => playback.some(part => part.id === unit.id)).map(unit => ({
     ...unit,
     positions: playback.filter(part => part.id === unit.id).map(part => part.position),

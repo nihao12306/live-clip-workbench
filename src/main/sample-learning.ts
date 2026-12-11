@@ -34,7 +34,7 @@ async function run(
   binary: string,
   args: string[],
   timeoutMs: number,
-  envOverrides?: NodeJS.ProcessEnv,
+  envOverrides?: Record<string, string>,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
@@ -302,19 +302,28 @@ async function readEmbeddedSubtitles(
 
 function localWhisperCandidates(): Array<{ python: string; model: string; tools: string }> {
   const configured = process.env.LIVE_CLIP_PYTHON;
-  const pythonCandidates = [configured].filter((item): item is string => Boolean(item));
+  const runtimeRoots = [
+    configured ? path.dirname(configured) : "",
+    "C:\\Users\\HP\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\python",
+    "D:\\codex\\.media_runtime\\python",
+  ].filter((item): item is string => Boolean(item));
   const toolsCandidates = [
     process.env.LIVE_CLIP_MEDIA_TOOLS ?? "",
+    "D:\\codex\\.media_tools",
     resourcePath("media-tools"),
   ].filter((item): item is string => Boolean(item));
   const modelCandidates = [
     process.env.LIVE_CLIP_WHISPER_MODEL ?? "",
+    "D:\\codex\\.media_models\\hub\\models--Systran--faster-whisper-base\\snapshots\\ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
     resourcePath("media-models", DEFAULT_SAMPLE_MODEL),
   ].filter((item): item is string => Boolean(item));
   const configuredModels = modelCandidates.filter((model) => commandExists(path.join(model, "model.bin")));
-  return pythonCandidates.flatMap((python) =>
-    toolsCandidates.flatMap((tools) => configuredModels.map((model) => ({ python, model, tools }))),
-  );
+  return runtimeRoots.flatMap((root) => {
+    const python = configured && root === path.dirname(configured)
+      ? configured
+      : path.join(root, "python.exe");
+    return toolsCandidates.flatMap((tools) => configuredModels.map((model) => ({ python, model, tools })));
+  });
 }
 
 export function hasLocalWhisperRuntime(): boolean {
@@ -359,10 +368,7 @@ async function transcribeWithLocalWhisper(videoPaths: string[]): Promise<Map<str
         candidate.python,
         ["-c", script, candidate.model, ...videoPaths],
         20 * 60_000,
-        {
-          ...(commandExists(candidate.tools) ? { PYTHONPATH: candidate.tools } : {}),
-          ...(process.env.LIVE_CLIP_MEDIA_MODELS ? { HF_HOME: process.env.LIVE_CLIP_MEDIA_MODELS } : {}),
-        },
+        { PYTHONPATH: candidate.tools, HF_HOME: "D:\\codex\\.media_models" },
       );
       return parseWhisperJsonLines(output, videoPaths);
     } catch {
@@ -383,7 +389,7 @@ function buildLearningText(
   const existingText = normalizeText(existing ?? "");
   const firstLearnedMarker = existingText.search(/【样片：[^】]+】/u);
   // Everything before the first generated sample block is treated as manual
-  // guidance. Generated blocks are
+  // guidance (for example the verified 6.21 context). Generated blocks are
   // rebuilt from the current files so re-reading cannot duplicate stale text.
   const manual = firstLearnedMarker >= 0
     ? existingText.slice(0, firstLearnedMarker).trim()

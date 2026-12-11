@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { publishTextFinal } from './text-final-delivery';
-import { clipTime, movedTextIds, originalMarks, originalTextSource } from '../shared/text-selection';
+import { allHookPicks, clipTime, movedBodyIndices, originalMarks, originalTextSource, selectedTimeRange } from '../shared/text-selection';
 import type { TextClip, TextJob } from '../shared/text-selection';
 import type { TextFeishuExport } from '../shared/types';
 import type { DatabaseService } from './database';
@@ -12,16 +11,19 @@ const paragraph = (content: string): FeishuTextBlock => ({ block_type: 2, text: 
 const elements = (block: FeishuTextBlock) => block.block_type === 2 ? block.text.elements
   : block.block_type === 3 ? block.heading1.elements : block.heading2.elements;
 export const blockText = (block: FeishuTextBlock) => elements(block)?.map(element => element.text_run?.content ?? '').join('') ?? '';
-export function importDate(job: TextJob) {
+export function formatShanghaiDate(value: Date | string) {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
-    .formatToParts(new Date(job.createdAt));
+    .formatToParts(typeof value === 'string' ? new Date(value) : value);
   const part = (type: string) => parts.find(item => item.type === type)!.value;
   return { key: `${part('year')}-${part('month')}-${part('day')}`, label: `${Number(part('month'))}.${Number(part('day'))}` };
 }
+export function importDate(job: TextJob) { return formatShanghaiDate(job.createdAt); }
+export function exportDate(now: Date = new Date()) { return formatShanghaiDate(now); }
 
 export function formattedCut(job: TextJob, clip: TextClip, number: number): FeishuTextBlock[] {
-  const moved = movedTextIds(clip);
-  const selected = new Set([...clip.body, ...(clip.hook ? [clip.hook] : [])].map(pick => pick.id));
+  const moved = movedBodyIndices(clip);
+  const activeRange = selectedTimeRange(clip);
+  const selected = new Set([...clip.body, ...allHookPicks(clip)].filter(pick => pick.ranges.length > 0).map(pick => pick.id));
   const spans: Array<{ first: number; last: number; index: number }> = [];
   clip.units.forEach((unit, index) => {
     if (!selected.has(unit.id)) return;
@@ -30,25 +32,29 @@ export function formattedCut(job: TextJob, clip: TextClip, number: number): Feis
       previous.last = unit.endMs; previous.index = index;
     } else spans.push({ first: unit.startMs, last: unit.endMs, index });
   });
-  if (!spans.length) throw new Error('请先选好正文或开头');
+  if (!spans.length || !activeRange) throw new Error('请先选好正文或开头');
   const source = originalTextSource(job);
   const unitMap = new Map(clip.units.map(unit => [unit.id, unit]));
   const movedAfter = new Map<string, typeof clip.body>();
   let anchor = '';
-  for (const pick of clip.body) {
-    if (moved.has(pick.id)) movedAfter.set(anchor, [...(movedAfter.get(anchor) ?? []), pick]);
+  for (const [bodyIndex, pick] of clip.body.entries()) {
+    if (moved.has(bodyIndex)) movedAfter.set(anchor, [...(movedAfter.get(anchor) ?? []), pick]);
     else anchor = pick.id;
   }
   const insertions = (id: string) => (movedAfter.get(id) ?? []).flatMap(pick => [
     run('\n'), ...pick.ranges.map(([start, end]) => run(unitMap.get(pick.id)!.text.slice(start, end), { background_color: 3 })),
   ]);
-  const body = clip.units.map((unit, index): FeishuTextBlock => {
+  const visibleUnits = clip.units.slice(activeRange.firstIndex, activeRange.lastIndex + 1);
+  const body = visibleUnits.map((unit, index): FeishuTextBlock => {
     const original = originalMarks(unit, clip, moved).map(mark => {
       const style: FeishuTextStyle = {};
       if (mark.className.includes('text-green')) style.background_color = 4;
       if (mark.className.includes('text-purple')) style.background_color = 6;
       if (mark.className.includes('text-yellow')) style.background_color = 3;
-      if (mark.className.includes('text-underline')) style.underline = true;
+      if (mark.className.includes('text-underline')) {
+        if (mark.className.includes('text-yellow')) style.strikethrough = true;
+        else style.underline = true;
+      }
       return run(mark.text, Object.keys(style).length ? style : undefined);
     });
     return { block_type: 2, text: { elements: [...(index === 0 ? insertions('') : []), ...original, ...insertions(unit.id)] } };
@@ -61,31 +67,35 @@ export function formattedCut(job: TextJob, clip: TextClip, number: number): Feis
   ];
 }
 
+const DATE_HEADING_PATTERN = /^(?:\d{4}\s*[./\-年]\s*)?(\d{1,2})\s*[./\-月]\s*(\d{1,2})\s*日?$/;
+
 export function planCut(blocks: FeishuDocumentBlock[], date: string) {
   const [month, day] = date.split('.').map(Number);
   let inDate = false;
-  let index = blocks.length;
+  let index = 0;
   let hasDate = false;
   let number = 0;
-  const dates: Array<{ value: number; index: number }> = [];
   blocks.forEach((block, position) => {
-    if (block.block_type === 3) {
-      if (inDate) index = position;
-      const match = blockText(block).trim().match(/^(?:\d{4}[./-])?(\d{1,2})[./-](\d{1,2})$/);
-      if (match) dates.push({ value: Number(match[1]) * 100 + Number(match[2]), index: position });
-      inDate = Boolean(match && Number(match[1]) === month && Number(match[2]) === day);
-      if (inDate) { hasDate = true; index = blocks.length; }
+    const isHeading1 = block.block_type === 3;
+    const dateMatch = (isHeading1 || block.block_type === 4)
+      ? blockText(block).trim().match(DATE_HEADING_PATTERN)
+      : null;
+    if (isHeading1 || dateMatch) {
+      if (inDate) {
+        index = position;
+        inDate = false;
+      }
+      if (!hasDate && dateMatch && Number(dateMatch[1]) === month && Number(dateMatch[2]) === day) {
+        inDate = true;
+        hasDate = true;
+        index = blocks.length;
+      }
     } else if (inDate && block.block_type === 4) {
       const match = blockText(block).match(/^切片\s*(\d+)/);
       number = Math.max(number, Number(match?.[1] ?? 0));
     }
   });
-  if (!hasDate && dates.length) {
-    const descending = dates.length < 2 || dates[0].value > dates[1].value;
-    const value = month * 100 + day;
-    index = dates.find(item => descending ? value > item.value : value < item.value)?.index ?? blocks.length;
-  }
-  return { index, number: number + 1, addDate: !hasDate };
+  return { index: hasDate ? index : 0, number: number + 1, addDate: !hasDate };
 }
 
 function signature(block: FeishuTextBlock) {
@@ -94,7 +104,7 @@ function signature(block: FeishuTextBlock) {
     const link = style?.link?.url ?? '';
     const url = /^https?%3a/i.test(link) ? decodeURIComponent(link) : link;
     return [element.text_run?.content, style?.background_color ?? 0, Boolean(style?.underline),
-      block.block_type === 2 && Boolean(style?.bold), url];
+      Boolean(style?.strikethrough), block.block_type === 2 && Boolean(style?.bold), url];
   })]);
 }
 
@@ -107,7 +117,11 @@ type Client = Pick<FeishuDriveService, 'createTextDocument' | 'resolveTextDocume
 
 export class FormattedTextExporter {
   private readonly queue = new Map<string, Promise<unknown>>();
-  constructor(private readonly database: Pick<DatabaseService, 'getSetting' | 'setSetting'>, private readonly client: Client) {}
+  constructor(
+    private readonly database: Pick<DatabaseService, 'getSetting' | 'setSetting'>,
+    private readonly client: Client,
+    private readonly now: () => Date = () => new Date(),
+  ) {}
   destinations(): Record<string, string> { return this.database.getSetting('text-feishu-destinations-v1', {}); }
   private async serial<T>(key: string, action: () => Promise<T>): Promise<T> {
     const previous = this.queue.get(key) ?? Promise.resolve();
@@ -134,17 +148,10 @@ export class FormattedTextExporter {
       });
     }
     return this.serial(document.documentId, async () => {
-      if (clip.confirmedFinal?.status === 'confirmed') {
-        const url = document.url ?? await this.client.textDocumentUrl(document.documentId);
-        if (!url) throw new Error('无法获取飞书文档链接');
-        await publishTextFinal(this.database, this.client, clip, teacher, document.documentId, url);
-        this.database.setSetting('text-feishu-destinations-v1', { ...this.destinations(), [teacher]: url });
-        return { documentId: document.documentId, url, formatVersion: 3 };
-      }
       const key = `text-feishu-formatted:${document.documentId}:${clip.id}`;
       let state = this.database.getSetting<Checkpoint | undefined>(key, undefined);
       if (!state) {
-        const date = importDate(job);
+        const date = exportDate(this.now());
         const plan = planCut(await this.client.textDocumentChildren(document.documentId), date.label);
         const sequenceKey = `text-feishu-sequence:${document.documentId}:${date.key}`;
         plan.number = Math.max(plan.number, this.database.getSetting(sequenceKey, 0) + 1);

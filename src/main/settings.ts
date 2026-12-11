@@ -38,10 +38,10 @@ export class SettingsService {
     if (!fs.existsSync(merged.ffprobePath) && fs.existsSync(this.defaultFfprobePath)) {
       merged.ffprobePath = this.defaultFfprobePath;
     }
-    // Keep all content analysis on the selected DeepSeek V4.1 Flash model.
-    // Migrate any stale local value so a previous Pro setting cannot silently
-    // route requests to a different model.
-    merged.deepseekModel = "deepseek-flash";
+    // Default to DeepSeek V4.1 Flash only when no custom model is configured.
+    if (!merged.deepseekModel?.trim()) {
+      merged.deepseekModel = "deepseek-flash";
+    }
     // A key file can remain after an OS/Electron credential-store change but
     // still be impossible to decrypt. Only report “已配置” when the key can
     // actually be read and will be usable by the next API request.
@@ -54,7 +54,7 @@ export class SettingsService {
     const { apiKey, feishuAppSecret, ...settingsInput } = input;
     const current = this.get();
     const next = { ...current, ...settingsInput };
-    next.deepseekModel = "deepseek-flash";
+    next.deepseekModel = next.deepseekModel?.trim() || "deepseek-flash";
     delete (next as Partial<AppSettings>).hasApiKey;
     this.database.setSetting("app-settings", next);
     if (apiKey !== undefined) {

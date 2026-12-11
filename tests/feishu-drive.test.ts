@@ -128,7 +128,7 @@ describe("FeishuDriveService access token refresh", () => {
     }));
     const originalUrl = "https://tingwu.aliyun.com/doc/transcripts/test?sl=1&key=a%2Bb#原链接";
     const job: TextJob = { id: "job", url: "https://tingwu.aliyun.com/doc/transcripts/test?sl=1&key=a%2Bb", originalUrl,
-      name: "10月14号示例讲师丁直播回放链接", status: "ready", message: "", createdAt: "", clips: [] };
+      name: "10月14号毛老师直播回放链接", status: "ready", message: "", createdAt: "", clips: [] };
     const clip: TextClip = {
       id: "clip", title: "标注稿", name: "选题", topicValue: "", completeness: "", titles: ["标注稿"], hooks: [], notes: [],
       hook: { id: "1", ranges: [[0, 3]] }, repeatHook: true,
@@ -141,13 +141,13 @@ describe("FeishuDriveService access token refresh", () => {
       setSetting: (key, value) => { store.set(key, structuredClone(value)); },
     }, new FeishuDriveService(settings, userDataPath));
     await expect(exporter.export(job, clip, "folderA", " ")).rejects.toThrow("老师姓名");
-    await expect(exporter.export(job, clip, "https://example.feishu.cn/drive/folder/folderA", "示例讲师丙")).rejects.toThrow("文档已创建");
-    const result = await exporter.export(job, clip, "folderA", "示例讲师丙");
-    await expect(exporter.export(job, clip, "folderA", "示例讲师丙")).resolves.toEqual(result);
+    await expect(exporter.export(job, clip, "https://example.feishu.cn/drive/folder/folderA", "刘老师")).rejects.toThrow("文档已创建");
+    const result = await exporter.export(job, clip, "folderA", "刘老师");
+    await expect(exporter.export(job, clip, "folderA", "刘老师")).resolves.toEqual(result);
     expect(result.url).toBe("https://example.feishu.cn/docx/docA");
     expect(calls).toHaveLength(4);
-    expect(calls[0].body).toEqual({ title: "示例讲师丙｜标注稿", folder_token: "folderA" });
-    expect(calls[1].body.children[0].text.elements[0].text_run.content).toBe("直播老师：示例讲师丙");
+    expect(calls[0].body).toEqual({ title: "刘老师｜标注稿", folder_token: "folderA" });
+    expect(calls[1].body.children[0].text.elements[0].text_run.content).toBe("直播老师：刘老师");
     for (const [index, text] of [[1, job.name], [2, originalUrl]] as const) {
       const run = calls[1].body.children[index].text.elements[1].text_run;
       expect(run.content).toBe(text);
@@ -156,14 +156,14 @@ describe("FeishuDriveService access token refresh", () => {
     expect(calls[1]).toEqual(calls[2]);
     const paragraphs = buildTextDocumentBlocks(job, clip).flatMap(block => block.block_type === 2 ? [block.text.elements] : []);
     expect(paragraphs).toContainEqual([
-      { text_run: { content: "后解释", text_element_style: { background_color: 3, underline: true } } },
+      { text_run: { content: "后解释", text_element_style: { background_color: 3, strikethrough: true } } },
       { text_run: { content: "对吧" } },
     ]);
     expect(paragraphs).toContainEqual([{ text_run: { content: "先提问", text_element_style: { background_color: 4, underline: true } } }]);
     expect(paragraphs).toContainEqual([{ text_run: { content: "给结论", text_element_style: { background_color: 6 } } }]);
     expect(paragraphs.some(elements => elements[0].text_run.text_element_style?.background_color === 3 &&
       elements[0].text_run.text_element_style?.underline === undefined)).toBe(true);
-    const delivery = { clipId: clip.id, teacher: "示例讲师丙", title: clip.title, documentId: result.documentId, exportedAt: "" };
+    const delivery = { clipId: clip.id, teacher: "刘老师", title: clip.title, documentId: result.documentId, exportedAt: "" };
     await exporter.sync(job, clip, delivery);
     expect(calls).toHaveLength(4);
     const revised = { ...clip, title: "新标题" };

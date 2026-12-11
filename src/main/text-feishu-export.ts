@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { clipTime, movedTextIds, originalMarks, originalTextSource, readingOrder, textOf } from '../shared/text-selection';
+import { clipTime, movedBodyIndices, originalMarks, originalTextSource, readingOrder, selectedTimeRange, textOf } from '../shared/text-selection';
 import type { TextClip, TextDelivery, TextJob, TextPick } from '../shared/text-selection';
 import type { TextFeishuExport } from '../shared/types';
 import type { DatabaseService } from './database';
@@ -25,7 +25,8 @@ function heading(content: string): FeishuTextBlock {
 export function buildTextDocumentBlocks(job: TextJob, clip: TextClip, teacher?: string): FeishuTextBlock[] {
   const sequence = readingOrder(clip);
   if (!sequence.length) throw new Error('请先选好开头或正文');
-  const moved = movedTextIds(clip);
+  const moved = movedBodyIndices(clip);
+  const activeRange = selectedTimeRange(clip);
   const byId = new Map(clip.units.map(unit => [unit.id, unit]));
   const sourceIndex = new Map(clip.units.map((unit, index) => [unit.id, index]));
   const ranges: Array<{ startMs: number; endMs: number; last: string; text: string }> = [];
@@ -42,8 +43,8 @@ export function buildTextDocumentBlocks(job: TextJob, clip: TextClip, teacher?: 
   }
   const movedAfter = new Map<string, TextPick[]>();
   let anchor = '';
-  for (const pick of clip.body) {
-    if (moved.has(pick.id)) movedAfter.set(anchor, [...(movedAfter.get(anchor) ?? []), pick]);
+  for (const [bodyIndex, pick] of clip.body.entries()) {
+    if (moved.has(bodyIndex)) movedAfter.set(anchor, [...(movedAfter.get(anchor) ?? []), pick]);
     else anchor = pick.id;
   }
   const insertions = (id: string) => (movedAfter.get(id) ?? []).map(pick => {
@@ -51,32 +52,37 @@ export function buildTextDocumentBlocks(job: TextJob, clip: TextClip, teacher?: 
     return paragraph(run(textOf(unit, pick), { background_color: colors.yellow }),
       run(`（移入 · 来源 ${clipTime(unit.startMs)}–${clipTime(unit.endMs, true)}）`));
   });
-  const original = clip.units.flatMap(unit => {
+  const visibleUnits = activeRange ? clip.units.slice(activeRange.firstIndex, activeRange.lastIndex + 1) : clip.units;
+  const original = visibleUnits.flatMap(unit => {
     const elements = originalMarks(unit, clip, moved).map(mark => {
       const style: FeishuTextStyle = {};
       for (const color of ['green', 'purple', 'yellow'] as const) {
         if (mark.className.includes(`text-${color}`)) style.background_color = colors[color];
       }
-      if (mark.className.includes('text-underline')) style.underline = true;
+      if (mark.className.includes('text-underline')) {
+        if (mark.className.includes('text-yellow')) style.strikethrough = true;
+        else style.underline = true;
+      }
       return run(mark.text, Object.keys(style).length ? style : undefined);
     });
     return [paragraph(...elements), ...insertions(unit.id)];
   });
-  const time = `${clipTime(clip.units[0].startMs)}–${clipTime(clip.units.at(-1)!.endMs, true)}`;
+  const time = activeRange
+    ? `${clipTime(activeRange.startMs)}–${clipTime(activeRange.endMs, true)}`
+    : `${clipTime(clip.units[0].startMs)}–${clipTime(clip.units.at(-1)!.endMs, true)}`;
   const source = originalTextSource(job);
   const sourceLink = { link: { url: encodeURIComponent(source) } };
   return [
     ...(teacher ? [paragraph(run(`直播老师：${teacher}`))] : []),
     paragraph(run(`原直播 ${time} · `), run(job.name || '打开原回放', sourceLink)),
     paragraph(run('原始回放链接：'), run(source, sourceLink)),
-    paragraph(run('绿色为开头，绿色加下划线表示原位置也保留。紫色为保留正文，黄色加下划线为移出，黄色为移入。无高亮为不选用。')),
+    paragraph(run('绿色为开头，绿色加下划线表示原位置也保留。紫色为保留正文，黄色加删除线为移出，黄色为移入。无高亮为不选用。')),
     heading('原文标注'), ...insertions(''), ...original,
     heading('通读拟剪稿'), ...ranges.flatMap(part => [
       paragraph(run(`${clipTime(part.startMs)}–${clipTime(part.endMs, true)}`)), paragraph(run(part.text)),
     ]),
     ...(clip.review ? [heading('衔接复核'), paragraph(run(clip.review.summary)), ...clip.review.issues.map(issue =>
       paragraph(run(`第 ${issue.from}–${issue.to} 段 · ${issue.why} ${issue.suggestion}`)))] : []),
-    ...(clip.notes.length ? [heading('转写备注'), ...clip.notes.map(note => paragraph(run(note)))] : []),
   ];
 }
 

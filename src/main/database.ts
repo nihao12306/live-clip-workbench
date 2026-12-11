@@ -283,6 +283,9 @@ export class DatabaseService {
     const account: AccountProfile = {
       id: input.id ?? crypto.randomUUID(),
       name: input.name.trim(),
+      aliases: (input.aliases ?? existing?.aliases ?? [])
+        .map((item) => item.trim())
+        .filter(Boolean),
       vertical: input.vertical ?? existing?.vertical ?? "教育",
       audience: input.audience ?? existing?.audience ?? "",
       persona: input.persona ?? existing?.persona ?? "",
@@ -303,6 +306,7 @@ export class DatabaseService {
             || existing?.selectionPrinciples?.trim()
             || ZENG_TEACHER_SELECTION_PRINCIPLES
           : input.selectionPrinciples ?? existing?.selectionPrinciples ?? "",
+      ruleConfig: input.ruleConfig ?? existing?.ruleConfig,
       fillerWords: input.fillerWords ?? existing?.fillerWords ?? [],
       platformSafeAreas: input.platformSafeAreas ?? existing?.platformSafeAreas ?? DEFAULT_PLATFORM_SAFE_AREAS,
       subtitleTemplate: input.subtitleTemplate ?? existing?.subtitleTemplate ?? DEFAULT_SUBTITLE_TEMPLATE,
