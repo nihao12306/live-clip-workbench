@@ -1004,46 +1004,10 @@ export class MediaService {
 }
 
 export function resolveBundledFfmpeg(): { ffmpeg: string; ffprobe: string } {
-  const staticFfmpeg = require("ffmpeg-static") as string | null;
-  const staticFfprobe = require("ffprobe-static") as { path?: string };
-  const configuredFfmpeg = process.env.FFMPEG_PATH;
-  const configuredFfprobe = process.env.FFPROBE_PATH;
-  const ffprobeCandidate = staticFfprobe.path;
-  const ffprobeCandidates = [
-    ffprobeCandidate,
-    ...(ffprobeCandidate
-      ? [
-          // ffprobe-static selects a folder from process.arch. A 32-bit
-          // Electron build can still run the x64 helper on 64-bit Windows,
-          // and older packages sometimes unpack only that sibling folder.
-          path.resolve(
-            path.dirname(ffprobeCandidate),
-            "..",
-            "x64",
-            path.basename(ffprobeCandidate),
-          ),
-          path.resolve(
-            path.dirname(ffprobeCandidate),
-            "..",
-            "ia32",
-            path.basename(ffprobeCandidate),
-          ),
-        ]
-      : []),
-  ].filter((value): value is string => Boolean(value));
-  const usableFfprobe = ffprobeCandidates
-    .map((value) => unpacked(value))
-    .find((value) => {
-    try {
-      fsSync.accessSync(value, fsSync.constants.F_OK);
-      return true;
-    } catch {
-      return false;
-    }
-    });
-  const bundledFfmpeg = staticFfmpeg ? unpacked(staticFfmpeg) : undefined;
+  const configuredFfmpeg = process.env.FFMPEG_PATH?.trim();
+  const configuredFfprobe = process.env.FFPROBE_PATH?.trim();
   return {
-    ffmpeg: configuredFfmpeg || bundledFfmpeg || path.join(os.homedir(), "ffmpeg"),
-    ffprobe: configuredFfprobe || usableFfprobe || (ffprobeCandidate ? unpacked(ffprobeCandidate) : undefined) || path.join(os.homedir(), "ffprobe")
+    ffmpeg: configuredFfmpeg || "ffmpeg",
+    ffprobe: configuredFfprobe || "ffprobe",
   };
 }

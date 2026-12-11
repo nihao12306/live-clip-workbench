@@ -10,12 +10,14 @@ import { DEFAULT_CROP_PRESET, DEFAULT_SUBTITLE_TEMPLATE } from "../src/shared/co
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "live-clip-sample-learning-"));
 const binaries = resolveBundledFfmpeg();
+const hasFfmpeg = spawnSync(binaries.ffmpeg, ["-version"], { windowsHide: true }).status === 0;
 const service = new SampleLearningService(
   () => binaries.ffmpeg,
   () => binaries.ffprobe,
 );
 
 beforeAll(() => {
+  if (!hasFfmpeg) return;
   const source = path.join(directory, "source.mp4");
   const generated = spawnSync(
     binaries.ffmpeg,
@@ -64,7 +66,7 @@ function sampleVideo(name: string): string {
 }
 
 describe("sample learning", () => {
-  it("re-reads changed sidecar text instead of reusing stale cache", async () => {
+  it.skipIf(!hasFfmpeg)("re-reads changed sidecar text instead of reusing stale cache", async () => {
     const video = sampleVideo("refresh.mp4");
     const sidecar = path.join(directory, "refresh.txt");
     fs.writeFileSync(sidecar, "很多家长以为学校只看分数，关键是专业组变化，建议根据孩子目标选择。", "utf8");
@@ -82,7 +84,7 @@ describe("sample learning", () => {
     expect(second.transcript).not.toContain("学校只看分数");
   }, 120_000);
 
-  it("rebuilds all selected samples and preserves manual context", async () => {
+  it.skipIf(!hasFfmpeg)("rebuilds all selected samples and preserves manual context", async () => {
     const firstVideo = sampleVideo("one.mp4");
     const secondVideo = sampleVideo("two.mp4");
     fs.writeFileSync(path.join(directory, "one.txt"), "第一条样片。", "utf8");

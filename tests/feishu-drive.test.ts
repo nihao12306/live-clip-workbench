@@ -156,7 +156,7 @@ describe("FeishuDriveService access token refresh", () => {
     expect(calls[1]).toEqual(calls[2]);
     const paragraphs = buildTextDocumentBlocks(job, clip).flatMap(block => block.block_type === 2 ? [block.text.elements] : []);
     expect(paragraphs).toContainEqual([
-      { text_run: { content: "后解释", text_element_style: { background_color: 3, underline: true } } },
+      { text_run: { content: "后解释", text_element_style: { background_color: 3, strikethrough: true } } },
       { text_run: { content: "对吧" } },
     ]);
     expect(paragraphs).toContainEqual([{ text_run: { content: "先提问", text_element_style: { background_color: 4, underline: true } } }]);

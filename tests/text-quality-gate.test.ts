@@ -40,12 +40,12 @@ describe('生成前的原文质量关', () => {
       expect(call).toHaveBeenCalledTimes(2);
     }
   });
-  it('超过十条触发原文加严复核而不截断到十条', async () => {
+  it('超过十条直接保留全部初审合格候选，不再触发重复的跨题复核', async () => {
     const call = vi.fn(async (_p, input: any) => ({ decisions: input.candidates.map(pass) }));
     const result = await screenTextCandidates(candidates(12), units, call);
     expect(result.candidates).toHaveLength(12);
-    expect(result.extraReview).toBe(true);
-    expect(call.mock.calls.filter(([p]) => p.includes('这是候选较多触发的跨题复核'))).toHaveLength(2);
+    expect(result.extraReview).toBe(false);
+    expect(call).toHaveBeenCalledTimes(2);
     expect(call.mock.calls[1][1].previousAccepted).toHaveLength(6);
   });
   it('全部否决时只调用扫描和批量复审，不调用逐条编稿，保留审核原因', async () => {
