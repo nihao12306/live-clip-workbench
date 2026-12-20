@@ -7,10 +7,52 @@ import { extractFeishuFolderToken, isFeishuDocUrl } from './feishu-drive';
 import type { FeishuDocumentBlock, FeishuDriveService, FeishuTextBlock, FeishuTextStyle } from './feishu-drive';
 
 const run = (content: string, style?: FeishuTextStyle) => ({ text_run: { content, ...(style ? { text_element_style: style } : {}) } });
-const paragraph = (content: string): FeishuTextBlock => ({ block_type: 2, text: { elements: [run(content)] } });
-const elements = (block: FeishuTextBlock) => block.block_type === 2 ? block.text.elements
-  : block.block_type === 3 ? block.heading1.elements : block.heading2.elements;
-export const blockText = (block: FeishuTextBlock) => elements(block)?.map(element => element.text_run?.content ?? '').join('') ?? '';
+const elements = (block: FeishuTextBlock) => {
+  if (!block || typeof block !== 'object') return [];
+  if (block.block_type === 2) return block.text?.elements ?? [];
+  if (block.block_type === 3) return block.heading1?.elements ?? [];
+  if (block.block_type === 4) return block.heading2?.elements ?? [];
+  return [];
+};
+export const blockText = (block: FeishuTextBlock) => elements(block).map(element => element.text_run?.content ?? '').join('');
+
+export function sanitizeFeishuLinkUrl(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    const parsed = new URL(trimmed);
+    // Strip title fragments like `#《2026-12-01 ...》` on Tingwu/Feishu URLs that Feishu Docx link validation can reject.
+    if (!/(?:^|\.)(?:qianwen|tongyi)\./i.test(parsed.hostname)) {
+      parsed.hash = '';
+    }
+    return parsed.href;
+  } catch {
+    return trimmed;
+  }
+}
+
+const FEISHU_WRITE_RETRY_DELAYS_MS = [800, 2000, 4000];
+const RECOVERABLE_CHECKPOINT_ERROR = /稿件段落结构有变|段落已被移动或删除/;
+
+function isRetryableFeishuWriteError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /429|99991400|1770032|frequency|rate.?limit|too many requests|fetch failed|terminated|econnreset|etimedout|timeout|HTTP 5\d\d|502|503|504/i.test(msg);
+}
+
+async function withFeishuWriteRetry<T>(action: () => Promise<T>): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= FEISHU_WRITE_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      return await action();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= FEISHU_WRITE_RETRY_DELAYS_MS.length || !isRetryableFeishuWriteError(error)) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, FEISHU_WRITE_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+  throw lastError;
+}
 export function formatShanghaiDate(value: Date | string) {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
     .formatToParts(typeof value === 'string' ? new Date(value) : value);
@@ -33,7 +75,8 @@ export function formattedCut(job: TextJob, clip: TextClip, number: number): Feis
     } else spans.push({ first: unit.startMs, last: unit.endMs, index });
   });
   if (!spans.length || !activeRange) throw new Error('请先选好正文或开头');
-  const source = originalTextSource(job);
+  const rawSource = originalTextSource(job);
+  const safeSource = sanitizeFeishuLinkUrl(rawSource);
   const unitMap = new Map(clip.units.map(unit => [unit.id, unit]));
   const movedAfter = new Map<string, typeof clip.body>();
   let anchor = '';
@@ -41,27 +84,35 @@ export function formattedCut(job: TextJob, clip: TextClip, number: number): Feis
     if (moved.has(bodyIndex)) movedAfter.set(anchor, [...(movedAfter.get(anchor) ?? []), pick]);
     else anchor = pick.id;
   }
-  const insertions = (id: string) => (movedAfter.get(id) ?? []).flatMap(pick => [
-    run('\n'), ...pick.ranges.map(([start, end]) => run(unitMap.get(pick.id)!.text.slice(start, end), { background_color: 3 })),
-  ]);
+  const insertions = (id: string) => (movedAfter.get(id) ?? []).flatMap(pick => {
+    const parts = pick.ranges
+      .map(([start, end]) => unitMap.get(pick.id)!.text.slice(start, end))
+      .filter(Boolean)
+      .map(text => run(text, { background_color: 3 }));
+    return parts.length ? [run('\n'), ...parts] : [];
+  });
   const visibleUnits = clip.units.slice(activeRange.firstIndex, activeRange.lastIndex + 1);
   const body = visibleUnits.map((unit, index): FeishuTextBlock => {
-    const original = originalMarks(unit, clip, moved).map(mark => {
-      const style: FeishuTextStyle = {};
-      if (mark.className.includes('text-green')) style.background_color = 4;
-      if (mark.className.includes('text-purple')) style.background_color = 6;
-      if (mark.className.includes('text-yellow')) style.background_color = 3;
-      if (mark.className.includes('text-underline')) {
-        if (mark.className.includes('text-yellow')) style.strikethrough = true;
-        else style.underline = true;
-      }
-      return run(mark.text, Object.keys(style).length ? style : undefined);
-    });
-    return { block_type: 2, text: { elements: [...(index === 0 ? insertions('') : []), ...original, ...insertions(unit.id)] } };
+    const original = originalMarks(unit, clip, moved)
+      .filter(mark => mark.text.length > 0)
+      .map(mark => {
+        const style: FeishuTextStyle = {};
+        if (mark.className.includes('text-green')) style.background_color = 4;
+        if (mark.className.includes('text-purple')) style.background_color = 6;
+        if (mark.className.includes('text-yellow')) style.background_color = 3;
+        if (mark.className.includes('text-underline')) {
+          if (mark.className.includes('text-yellow')) style.strikethrough = true;
+          else style.underline = true;
+        }
+        return run(mark.text, Object.keys(style).length ? style : undefined);
+      });
+    const blockElements = [...(index === 0 ? insertions('') : []), ...original, ...insertions(unit.id)]
+      .filter(el => el.text_run.content.length > 0);
+    return { block_type: 2, text: { elements: blockElements.length ? blockElements : [run(unit.text || ' ')] } };
   });
   return [
     { block_type: 4, heading2: { elements: [run(`切片${number}：${clip.title}`)] } },
-    { block_type: 2, text: { elements: [run('回放链接：'), run(source, { link: { url: encodeURIComponent(source) } })] } },
+    { block_type: 2, text: { elements: [run('回放链接：'), run(rawSource, { link: { url: encodeURIComponent(safeSource) } })] } },
     { block_type: 2, text: { elements: [run(spans.map(span => `${clipTime(span.first)}-${clipTime(span.last, true)}`).join('、'), { bold: true })] } },
     ...body,
   ];
@@ -150,7 +201,28 @@ export class FormattedTextExporter {
     return this.serial(document.documentId, async () => {
       const key = `text-feishu-formatted:${document.documentId}:${clip.id}`;
       let state = this.database.getSetting<Checkpoint | undefined>(key, undefined);
-      if (!state) {
+      const writeBlocks = async (checkpoint: Checkpoint) => {
+        while (checkpoint.ids.length < checkpoint.planned.length) {
+          checkpoint.pendingToken ??= randomUUID();
+          this.database.setSetting(key, checkpoint);
+          const batch = checkpoint.planned.slice(checkpoint.ids.length, checkpoint.ids.length + 40);
+          const ids = await withFeishuWriteRetry(() =>
+            this.client.insertTextDocumentBlocks(
+              checkpoint.documentId,
+              batch,
+              checkpoint.pendingToken!,
+              checkpoint.index + checkpoint.ids.length,
+            ),
+          );
+          checkpoint.ids.push(...ids);
+          delete checkpoint.pendingToken;
+          this.database.setSetting(key, checkpoint);
+        }
+        checkpoint.signatures ??= checkpoint.planned.slice(checkpoint.skipDate).map(signature);
+        this.database.setSetting(key, checkpoint);
+      };
+
+      const createFreshState = async (): Promise<Checkpoint> => {
         const date = exportDate(this.now());
         const plan = planCut(await this.client.textDocumentChildren(document.documentId), date.label);
         const sequenceKey = `text-feishu-sequence:${document.documentId}:${date.key}`;
@@ -158,22 +230,37 @@ export class FormattedTextExporter {
         this.database.setSetting(sequenceKey, plan.number);
         const planned = formattedCut(job, clip, plan.number);
         if (plan.addDate) planned.unshift({ block_type: 3, heading1: { elements: [run(date.label)] } });
-        state = { ...document, formatVersion: 2, cutNumber: plan.number, importDate: date.key, index: plan.index,
-          skipDate: plan.addDate ? 1 : 0, planned, ids: [] };
-        this.database.setSetting(key, state);
+        const fresh: Checkpoint = {
+          ...document,
+          formatVersion: 2,
+          cutNumber: plan.number,
+          importDate: date.key,
+          index: plan.index,
+          skipDate: plan.addDate ? 1 : 0,
+          planned,
+          ids: [],
+        };
+        this.database.setSetting(key, fresh);
+        return fresh;
+      };
+
+      if (!state) {
+        state = await createFreshState();
       }
-      while (state.ids.length < state.planned.length) {
-        state.pendingToken ??= randomUUID();
-        this.database.setSetting(key, state);
-        const batch = state.planned.slice(state.ids.length, state.ids.length + 40);
-        const ids = await this.client.insertTextDocumentBlocks(state.documentId, batch, state.pendingToken, state.index + state.ids.length);
-        state.ids.push(...ids);
-        delete state.pendingToken;
-        this.database.setSetting(key, state);
+      await writeBlocks(state);
+      try {
+        await this.update(job, clip, state, key);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (RECOVERABLE_CHECKPOINT_ERROR.test(msg)) {
+          // User changed start/end range (different paragraph count) or manually moved/deleted old blocks:
+          // start a clean new cut instead of permanently deadlocking re-export.
+          state = await createFreshState();
+          await writeBlocks(state);
+        } else {
+          throw error;
+        }
       }
-      state.signatures ??= state.planned.slice(state.skipDate).map(signature);
-      this.database.setSetting(key, state);
-      await this.update(job, clip, state, key);
       state.url ??= document.url ?? await this.client.textDocumentUrl(state.documentId).catch(() => undefined);
       this.database.setSetting(key, state);
       if (state.url) this.database.setSetting('text-feishu-destinations-v1', { ...this.destinations(), [teacher]: state.url });
@@ -215,7 +302,9 @@ export class FormattedTextExporter {
       return { id, block: planned[index] };
     });
     for (let index = 0; index < updates.length; index += 40) {
-      await this.client.updateTextDocumentBlocks(state.documentId, updates.slice(index, index + 40));
+      await withFeishuWriteRetry(() =>
+        this.client.updateTextDocumentBlocks(state.documentId, updates.slice(index, index + 40)),
+      );
     }
     state.signatures = planned.map(signature);
     this.database.setSetting(key, state);

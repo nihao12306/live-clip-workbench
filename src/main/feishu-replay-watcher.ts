@@ -353,8 +353,8 @@ function existingJobNormalizedUrls(jobs: TextJob[]): Set<string> {
 
 function summarizeError(error: unknown): string {
   const detail = error instanceof Error ? error.message : String(error);
-  if (/尚未连接飞书|授权已过期|授权已失效|99991663|99991668|99991677/i.test(detail)) {
-    return "飞书授权已过期或未连接，请重新授权飞书";
+  if (/尚未连接飞书|授权已过期|授权已失效|登录态已失效|20064|99991663|99991668|99991677/i.test(detail)) {
+    return "飞书登录态已失效，请在「本地设置 → 飞书授权」重新连接并授权飞书";
   }
   if (/forbidden|permission|91403|1254302|403/i.test(detail)) {
     return "当前飞书账号没有该多维表格的查看权限，请联系管理员开通读权限";
@@ -365,9 +365,11 @@ function summarizeError(error: unknown): string {
 export class FeishuReplayWatcher {
   private readonly pendingQueue: QueuedReplayItem[] = [];
   private checking = false;
+  private suspended = false;
   private startupTimer?: NodeJS.Timeout;
   private pollTimer?: NodeJS.Timeout;
   private drainTimer?: NodeJS.Timeout;
+  private resumeTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly database: DatabaseService,
@@ -469,12 +471,41 @@ export class FeishuReplayWatcher {
     if (this.startupTimer) clearTimeout(this.startupTimer);
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.drainTimer) clearInterval(this.drainTimer);
+    if (this.resumeTimer) clearTimeout(this.resumeTimer);
     this.startupTimer = undefined;
     this.pollTimer = undefined;
     this.drainTimer = undefined;
+    this.resumeTimer = undefined;
+  }
+
+  /** Pause background Feishu polling when the computer goes to sleep so we never fire a half-dropped token refresh. */
+  suspend(): void {
+    this.suspended = true;
+    if (this.resumeTimer) {
+      clearTimeout(this.resumeTimer);
+      this.resumeTimer = undefined;
+    }
+  }
+
+  /** Wait for Wi-Fi / network to stabilize after wake-up before resuming background polling. */
+  resume(cooldownMs = 20_000): void {
+    if (this.resumeTimer) clearTimeout(this.resumeTimer);
+    if (cooldownMs <= 0) {
+      this.suspended = false;
+      this.resumeTimer = undefined;
+      void this.backgroundTick();
+      return;
+    }
+    this.suspended = true;
+    this.resumeTimer = setTimeout(() => {
+      this.resumeTimer = undefined;
+      this.suspended = false;
+      void this.backgroundTick();
+    }, cooldownMs);
   }
 
   private async backgroundTick(): Promise<void> {
+    if (this.suspended) return;
     const config = this.ensureConfig();
     if (!config.enabled || !config.sources.some((s) => s.enabled)) return;
     const status: FeishuConnectionInfo = await this.feishu.getStatus();

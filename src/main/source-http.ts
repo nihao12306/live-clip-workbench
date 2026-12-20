@@ -1,10 +1,12 @@
 export type SourceFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export function sourceNetworkError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  const cause = error.cause as { code?: string } | undefined;
-  return /fetch failed|terminated|network|socket|ECONN|ETIMEDOUT|UND_ERR|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_PROXY|ERR_TUNNEL|ERR_FAILED|ERR_INTERNET_DISCONNECTED|ERR_TIMED_OUT|timeout|timed out/i
-    .test(error.message + ' ' + (cause?.code ?? ''));
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { name?: string; message?: string; cause?: { code?: string } };
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
+  const text = `${err.message ?? ''} ${err.cause?.code ?? ''}`;
+  return /fetch failed|terminated|other side closed|network|socket|ECONN|EPIPE|EAI_AGAIN|ETIMEDOUT|UND_ERR|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_PROXY|ERR_TUNNEL|ERR_FAILED|ERR_INTERNET_DISCONNECTED|ERR_TIMED_OUT|timeout|timed out/i
+    .test(text);
 }
 
 /** Use Chromium's system networking first, with a second transport for connection failures. */

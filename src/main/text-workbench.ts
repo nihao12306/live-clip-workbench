@@ -140,15 +140,42 @@ function candidateUnits(units: TextUnit[], candidate: Pick<Candidate, 'startId' 
   return kept;
 }
 
-function resolveQuote(quote: z.infer<typeof quotation>, units: Map<string, TextUnit>): TextPick {
+function findLooseVerbatimSpan(original: string, target: string, cursor: number): TextRange | undefined {
+  const normChars: string[] = [];
+  const origIndices: number[] = [];
+  for (let i = cursor; i < original.length; i++) {
+    const ch = original[i];
+    if (/[\s\p{P}]/u.test(ch)) continue;
+    normChars.push(ch);
+    origIndices.push(i);
+  }
+  const normTarget = target.replace(/[\s\p{P}]+/gu, '');
+  if (normTarget.length < 2) return undefined;
+  const normOriginal = normChars.join('');
+  const matchIdx = normOriginal.indexOf(normTarget);
+  if (matchIdx < 0) return undefined;
+  const start = origIndices[matchIdx];
+  const end = origIndices[matchIdx + normTarget.length - 1] + 1;
+  return [start, end];
+}
+
+export function resolveQuote(quote: z.infer<typeof quotation>, units: Map<string, TextUnit>): TextPick {
   const unit = units.get(quote.id);
   if (!unit) throw new Error(`引用不在候选原文内 ${quote.id}`);
   let cursor = 0;
   const ranges = (quote.keep ?? [unit.text]).map((text): TextRange => {
+    if (!text.trim()) throw new Error(`引用不是逐字原话 ${quote.id}「${text}」`);
     const start = unit.text.indexOf(text, cursor);
-    if (start < 0 || !text.trim()) throw new Error(`引用不是逐字原话 ${quote.id}「${text}」`);
-    cursor = start + text.length;
-    return [start, cursor];
+    if (start >= 0) {
+      cursor = start + text.length;
+      return [start, cursor];
+    }
+    const loose = findLooseVerbatimSpan(unit.text, text, cursor);
+    if (loose) {
+      cursor = loose[1];
+      return loose;
+    }
+    throw new Error(`引用不是逐字原话 ${quote.id}「${text}」`);
   });
   return { id: quote.id, ranges };
 }
@@ -700,10 +727,23 @@ export class TextWorkbench {
     job.failureStage = '整理候选';
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i];
+      const clipCacheKey = `text-clip-checkpoint:${job.id}:${createHash('sha256').update(JSON.stringify([
+        candidate.startId,
+        candidate.endId,
+        candidate.unitIds ?? [],
+        candidate.name,
+      ])).digest('hex').slice(0, 16)}`;
+      const cachedClip = this.database.getSetting<TextClip | undefined>(clipCacheKey, undefined);
+      if (cachedClip) {
+        job.clips.push(cachedClip);
+        continue;
+      }
       job.message = `正在生成文字初稿 · ${i + 1}/${candidates.length}`;
       this.persist(job);
       try {
-        job.clips.push(await this.selectClip(candidate, candidateUnits(scopedUnits, candidate), job));
+        const clip = await this.selectClip(candidate, candidateUnits(scopedUnits, candidate), job);
+        this.database.setSetting(clipCacheKey, clip);
+        job.clips.push(clip);
       } catch (error) {
         failures.push(`${candidate.name}（${error instanceof Error ? error.message : String(error)}）`);
       }
@@ -794,10 +834,32 @@ export class TextWorkbench {
             ...(teacherRulePack ? { teacherRulePack } : {}),
           }, raw => {
             const parsed = scanResult.parse(raw);
-            for (const candidate of [...parsed.candidates, ...parsed.crossSpanRequests ?? []]) candidateUnits(window, candidate);
             const ids = new Set(window.map(unit => unit.id));
-            if (parsed.supportUnitIds?.some(id => !ids.has(id))) throw new Error(candidateRangeError);
-            return parsed;
+            const validCandidates = parsed.candidates.filter(candidate => {
+              try {
+                candidateUnits(window, candidate);
+                return true;
+              } catch {
+                return false;
+              }
+            });
+            if (parsed.candidates.length > 0 && validCandidates.length === 0) {
+              throw new Error(candidateRangeError);
+            }
+            const validRequests = (parsed.crossSpanRequests ?? []).filter(request => {
+              try {
+                candidateUnits(window, request);
+                return true;
+              } catch {
+                return false;
+              }
+            });
+            const validSupportIds = (parsed.supportUnitIds ?? []).filter(id => ids.has(id));
+            return {
+              candidates: validCandidates,
+              crossSpanRequests: validRequests.length ? validRequests : undefined,
+              supportUnitIds: validSupportIds.length ? validSupportIds : undefined,
+            };
           }, (prompt, input, effort) => select('scan', prompt, input, effort));
       this.database.setSetting(scanKey, result);
       shortlist.push(...result.candidates.map(item => ({ ...item, topicAngle: item.topicAngle ?? undefined })));
@@ -931,15 +993,21 @@ export class TextWorkbench {
     const selectionLearning = learnedSelection && (learnedSelection.selectionFeedback || learnedSelection.accountReference)
       ? { selectionFeedback: learnedSelection.selectionFeedback, accountReference: learnedSelection.accountReference } : undefined;
     let feedback: string | undefined;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const raw = await this.model.textSelection(editPrompt + (editorialLearning ? '\n过往改稿经验只用于判断取舍。generalRules 是跨老师的通用经验，teacherExperience 只属于当前老师。以本场口播通顺、因果完整为先，仅引用当前 units 的原话。' : ''),
-          { candidate, units, feedback, stageEditRules: stageRules.edit, editorialLearning, selectionLearning }, 'analysis');
+          { candidate, units, feedback, stageEditRules: stageRules.edit, editorialLearning, selectionLearning }, 'analysis', 'low');
         const plan = modelPlan.parse(raw);
         const hooks = plan.hooks.map(hook => resolveQuote(hook, map));
-        const hook = hooks[plan.selectedHook];
+        const hook = hooks[plan.selectedHook] ?? hooks[0];
         if (!hook) throw new Error('开头编号不合法');
-        const body = plan.body.map(part => resolveQuote(part, map));
+        const seenBodyIds = new Set<string>();
+        const uniqueBodyQuotes = plan.body.filter(part => {
+          if (seenBodyIds.has(part.id)) return false;
+          seenBodyIds.add(part.id);
+          return true;
+        });
+        const body = uniqueBodyQuotes.map(part => resolveQuote(part, map));
         const titles = [...new Set(plan.titles.map(title => title.text))];
         const edit = validateTextEdit({ title: titles[0], hook, repeatHook: false, body }, units);
         if (!edit.body.length) throw new Error('候选缺少正文');

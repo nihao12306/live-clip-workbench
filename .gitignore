@@ -7,3 +7,5 @@ coverage/
 ui-smoke.png
 .env
 .DS_Store
+handoff/*实测*/
+*.mp4

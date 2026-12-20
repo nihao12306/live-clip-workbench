@@ -59,6 +59,7 @@ export const SCHEDULE_STANDARD_FIELDS: StandardFieldSpec[] = [
 export const PERFORMANCE_STANDARD_FIELDS: StandardFieldSpec[] = [
   { name: '出镜老师', createType: 1, compatibleTypes: [1, 3] },
   { name: '视频标题', createType: 1, compatibleTypes: [1] },
+  { name: 'clip_uid', createType: 1, compatibleTypes: [1] },
   { name: '文字稿', createType: 1, compatibleTypes: [1] },
 ];
 
@@ -564,30 +565,45 @@ export async function syncExportToFeishuBitables(
         );
 
         const perfRecords = await client.listBitableRecords(cfg.performanceAppToken, cfg.performanceTableId);
-        const matchedRows: Array<{ recordId: string; existingTranscript: string }> = [];
+        const byClipUid: Array<{ recordId: string; existingTranscript: string; hasClipUid: boolean }> = [];
+        const byTeacherTitle: Array<{ recordId: string; existingTranscript: string; hasClipUid: boolean }> = [];
         for (const row of perfRecords) {
+          const rowClipUid = readPlainText(row.fields['clip_uid']);
+          const item = {
+            recordId: row.record_id,
+            existingTranscript: readPlainText(row.fields[cfg.transcriptFieldName]),
+            hasClipUid: rowClipUid === clipUid,
+          };
+          if (rowClipUid && rowClipUid === clipUid) {
+            byClipUid.push(item);
+            continue;
+          }
           const rowTeacher = canonicalTeacherKey(readPlainText(row.fields['出镜老师']), accounts);
           const rowTitle = normalizeMatchKey(readPlainText(row.fields['视频标题']));
           if (!rowTeacher || !rowTitle) continue;
-          if (rowTeacher !== currentTeacherKey || rowTitle !== currentTitleKey) continue;
-          matchedRows.push({
-            recordId: row.record_id,
-            existingTranscript: readPlainText(row.fields[cfg.transcriptFieldName]),
-          });
+          if (rowTeacher === currentTeacherKey && rowTitle === currentTitleKey) {
+            byTeacherTitle.push(item);
+          }
         }
+        const matchedRows = byClipUid.length > 0 ? byClipUid : byTeacherTitle;
 
         const perfMismatchSet = new Set(ensuredPerf.mismatched);
         if (matchedRows.length > 0) {
           for (const item of matchedRows) {
-            if (!item.existingTranscript || item.existingTranscript !== cleanText) {
+            const needTranscript = !item.existingTranscript || item.existingTranscript !== cleanText;
+            const needClipUid = !item.hasClipUid;
+            if (needTranscript || needClipUid) {
               const safePerfUpdate = buildSafeWritePayload(
-                { [cfg.transcriptFieldName]: cleanText },
+                {
+                  ...(needTranscript ? { [cfg.transcriptFieldName]: cleanText } : {}),
+                  ...(needClipUid ? { clip_uid: clipUid } : {}),
+                },
                 perfFields,
                 perfMismatchSet,
               );
               if (Object.keys(safePerfUpdate).length) {
                 await client.updateBitableRecord(cfg.performanceAppToken, cfg.performanceTableId, item.recordId, safePerfUpdate);
-                transcriptBackfilled += 1;
+                if (needTranscript) transcriptBackfilled += 1;
               }
             }
           }
@@ -596,6 +612,7 @@ export async function syncExportToFeishuBitables(
             {
               出镜老师: resolvedPerfTeacher,
               视频标题: input.clip.title,
+              clip_uid: clipUid,
               [cfg.transcriptFieldName]: cleanText,
             },
             perfFields,

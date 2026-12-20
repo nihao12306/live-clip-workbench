@@ -59,6 +59,6 @@ describe('source transport recovery', () => {
     await vi.advanceTimersByTimeAsync(2100);
     await expect(work).resolves.toMatchObject([{ text: '只用本场原话。' }]);
     expect(request).toHaveBeenCalledTimes(2);
-    expect(progress).toHaveBeenCalledWith(expect.stringContaining('2/3'));
+    expect(progress).toHaveBeenCalledWith(expect.stringContaining('2/5'));
   });
 });

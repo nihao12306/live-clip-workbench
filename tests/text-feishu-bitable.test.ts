@@ -95,6 +95,7 @@ describe('导出到飞书后写入排期表（剪辑进度留空）并同步表�
     expect(perfRows[0].fields).toEqual({
       出镜老师: '胡老师',
       视频标题: '要不要为法学牺牲院校层次？',
+      clip_uid: expect.stringMatching(/^clip_/),
       文字稿: '学法等于要亏分。不干法千万别乱报法学。',
     });
   });
@@ -230,7 +231,7 @@ describe('导出到飞书后写入排期表（剪辑进度留空）并同步表�
     // Mismatched column was not written
     expect(createdRowsByTable.tblNewSched[0]['计划发布时间']).toBeUndefined();
     expect(createdRowsByTable.tblNewSched[0]['排期占用状态']).toBe('待安排');
-    // Performance table only creates 3 clean columns
-    expect(createdFieldsByTable.tblNewPerf.map(f => f.name)).toEqual(['出镜老师', '视频标题', '文字稿']);
+    // Performance table only creates 4 clean columns (with clip_uid for anti-breakage)
+    expect(createdFieldsByTable.tblNewPerf.map(f => f.name)).toEqual(['出镜老师', '视频标题', 'clip_uid', '文字稿']);
   });
 });

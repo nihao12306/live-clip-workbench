@@ -174,4 +174,73 @@ describe("FeishuDriveService access token refresh", () => {
     expect(calls[4].body.index).toBe(0);
     expect(calls[4].body.children[1].heading2.elements[0].text_run.content).toBe("新标题");
   });
+
+  it("marks connection invalid and stops hammering when refresh token is revoked (20064)", async () => {
+    const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-20064-test-"));
+    temporaryDirectories.push(userDataPath);
+    fs.writeFileSync(
+      path.join(userDataPath, "feishu-auth.bin"),
+      JSON.stringify({ appId: "test-app", accessToken: "old", expiresAt: 0, refreshToken: "revoked-rt" }),
+    );
+    const settings = {
+      get: () => ({ feishuAppId: "test-app", feishuUpdateFolderToken: "" }),
+      getFeishuAppSecret: () => "secret",
+    } as unknown as SettingsService;
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ code: 20064, error_description: "The refresh token has been revoked." }, 400),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const service = new FeishuDriveService(settings, userDataPath, fetchMock as any);
+
+    await expect(service.listFiles("folder")).rejects.toThrow("飞书登录态已失效（20064）");
+    const status = await service.getStatus();
+    expect(status.connected).toBe(false);
+    expect(status.message).toContain("飞书登录态已失效（20064）");
+
+    // Subsequent call should fail immediately without calling Feishu again
+    await expect(service.listFiles("folder")).rejects.toThrow("飞书登录态已失效（20064）");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("translates Feishu 1770032 document permission errors into friendly Chinese", async () => {
+    const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-1770032-test-"));
+    temporaryDirectories.push(userDataPath);
+    fs.writeFileSync(
+      path.join(userDataPath, "feishu-auth.bin"),
+      JSON.stringify({ appId: "test-app", accessToken: "valid", expiresAt: Date.now() + 3600000 }),
+    );
+    const settings = {
+      get: () => ({ feishuAppId: "test-app" }),
+      getFeishuAppSecret: () => "secret",
+    } as unknown as SettingsService;
+    const fetchMock = vi.fn(async () => jsonResponse({ code: 1770032, msg: "forBidden" }, 403));
+    const service = new FeishuDriveService(settings, userDataPath, fetchMock as any);
+
+    await expect(service.listFiles("folder")).rejects.toThrow("没有这篇文档的阅读权限（1770032）");
+  });
+
+  it("retries transient 502 errors when reading Feishu minutes transcript", async () => {
+    const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-minutes-retry-"));
+    temporaryDirectories.push(userDataPath);
+    fs.writeFileSync(
+      path.join(userDataPath, "feishu-auth.bin"),
+      JSON.stringify({ appId: "test-app", accessToken: "valid", expiresAt: Date.now() + 3600000 }),
+    );
+    const settings = {
+      get: () => ({ feishuAppId: "test-app" }),
+      getFeishuAppSecret: () => "secret",
+    } as unknown as SettingsService;
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return new Response("bad gateway", { status: 502 });
+      return new Response("1\n00:00:01,000 --> 00:00:03,000\n你好世界\n", { status: 200 });
+    });
+    const service = new FeishuDriveService(settings, userDataPath, fetchMock as any);
+    const progress: string[] = [];
+    const text = await service.readMinutesTranscript("min123", "srt", undefined, (msg) => progress.push(msg), 2);
+    expect(text).toContain("你好世界");
+    expect(calls).toBe(2);
+    expect(progress.some((m) => m.includes("重试"))).toBe(true);
+  });
 });

@@ -6,6 +6,7 @@ import {
   Menu,
   Notification,
   net,
+  powerMonitor,
   protocol,
   shell,
   session,
@@ -81,6 +82,19 @@ import type {
 
 if (process.platform === "win32") {
   app.setAppUserModelId("cn.liveclip.workbench");
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
 }
 
 protocol.registerSchemesAsPrivileged([
@@ -1327,6 +1341,7 @@ function notifyDueReminders(): void {
 }
 
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
   protocol.handle("local-media", (request) => localMediaResponse(request));
   try {
     const migration = migrateLegacyUserDataIfNeeded(app.getPath("userData"));
@@ -1411,6 +1426,12 @@ app.whenReady().then(async () => {
   );
   feishuReplayWatcher = new FeishuReplayWatcher(database, feishu, textWorkbench);
   feishuReplayWatcher.start();
+  powerMonitor.on("suspend", () => {
+    feishuReplayWatcher?.suspend();
+  });
+  powerMonitor.on("resume", () => {
+    feishuReplayWatcher?.resume(20_000);
+  });
   processor = new TaskProcessor(database, media, model, sources);
   exporter = new ExportService(database, media, model, settings);
   repairPersistedCandidateOpenings();

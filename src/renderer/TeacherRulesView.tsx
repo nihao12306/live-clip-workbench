@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AccountProfile } from "../shared/types";
 import {
   buildSnapshotFromAccount,
@@ -78,6 +78,7 @@ function TagEditor({
         <input
           value={input}
           onChange={(e) => setInput(e.target.value)}
+          onBlur={commit}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
@@ -107,7 +108,10 @@ export function TeacherRulesView({
   const [selectedId, setSelectedId] = useState<string>(GLOBAL_RULE_ACCOUNT_ID);
   const [tab, setTab] = useState<RuleTab>("current");
   const [draft, setDraft] = useState<TeacherRuleSnapshot | null>(null);
+  const [aliasesInput, setAliasesInput] = useState("");
   const [dirty, setDirty] = useState(false);
+  const lastSyncedKeyRef = useRef("");
+  const lastFeedbackKeyRef = useRef("");
   const [busy, setBusy] = useState(false);
   const [newRuleText, setNewRuleText] = useState("");
   const [batchPasteOpen, setBatchPasteOpen] = useState(false);
@@ -171,20 +175,47 @@ export function TeacherRulesView({
     }
   }, [accounts.length, isGlobal, selectedAccount]);
 
-  // Sync draft whenever selection or server data updates (if not currently dirty)
-  useEffect(() => {
+  // Sync draft ONLY when switching target or when server data actually changes while clean.
+  // App.tsx polls getSnapshot() every 2.5s, which produces fresh AccountProfile object
+  // references even when nothing changed — never overwrite user edits on background polls!
+  const syncSignature = useMemo(() => {
     if (isGlobal) {
-      if (globalProfile) {
-        setDraft(snapshotFromGlobalProfile(globalProfile));
-        setDirty(false);
-      }
-    } else if (selectedAccount) {
-      setDraft(buildSnapshotFromAccount(selectedAccount));
-      setDirty(false);
+      if (!globalProfile) return "";
+      return `global::${globalProfile.updatedAt ?? ""}::${globalProfile.ruleConfig?.currentVersion ?? 0}`;
     }
-    setExpandedVersion(null);
-    void loadFeedbacks(selectedId);
-  }, [globalProfile, isGlobal, loadFeedbacks, selectedAccount, selectedId]);
+    if (!selectedAccount) return "";
+    return `acc::${selectedAccount.id}::${selectedAccount.updatedAt ?? ""}::${selectedAccount.ruleConfig?.currentVersion ?? 0}`;
+  }, [globalProfile, isGlobal, selectedAccount]);
+
+  useEffect(() => {
+    if (!syncSignature) return;
+    const switchedTarget = !lastSyncedKeyRef.current.startsWith(
+      isGlobal ? "global::" : `acc::${selectedAccount?.id ?? ""}::`,
+    );
+    if (!switchedTarget && (dirty || lastSyncedKeyRef.current === syncSignature)) {
+      return;
+    }
+    if (isGlobal && globalProfile) {
+      const next = snapshotFromGlobalProfile(globalProfile);
+      setDraft(next);
+      setAliasesInput(next.aliases.join("，"));
+      setDirty(false);
+      lastSyncedKeyRef.current = syncSignature;
+    } else if (!isGlobal && selectedAccount) {
+      const next = buildSnapshotFromAccount(selectedAccount);
+      setDraft(next);
+      setAliasesInput(next.aliases.join("，"));
+      setDirty(false);
+      lastSyncedKeyRef.current = syncSignature;
+    }
+    if (switchedTarget) {
+      setExpandedVersion(null);
+    }
+    if (lastFeedbackKeyRef.current !== syncSignature) {
+      lastFeedbackKeyRef.current = syncSignature;
+      void loadFeedbacks(selectedId);
+    }
+  }, [dirty, globalProfile, isGlobal, loadFeedbacks, selectedAccount, selectedId, syncSignature]);
 
   const currentRuleConfig = useMemo(() => {
     if (isGlobal) return globalProfile?.ruleConfig;
@@ -652,13 +683,15 @@ export function TeacherRulesView({
                         <label className="tr-field">
                           <span className="tr-label">常用别名（选填）</span>
                           <input
-                            value={draft.aliases.join("，")}
-                            onChange={(e) =>
+                            value={aliasesInput}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              setAliasesInput(raw);
                               updateDraft((cur) => ({
                                 ...cur,
-                                aliases: e.target.value.split(/[，,]+/).map((s) => s.trim()).filter(Boolean),
-                              }))
-                            }
+                                aliases: raw.split(/[，,]+/).map((s) => s.trim()).filter(Boolean),
+                              }));
+                            }}
                             placeholder="逗号分隔，例如：胡老师(文科)，老胡"
                           />
                         </label>

@@ -13,7 +13,7 @@ import type {
   FeishuFolderSetupResult,
 } from "../shared/types";
 import { SettingsService } from "./settings";
-import type { SourceFetch } from "./source-http";
+import { sourceNetworkError, type SourceFetch } from "./source-http";
 
 const FEISHU_API_BASE = "https://open.feishu.cn/open-apis";
 const OAUTH_REDIRECT_URI = "http://127.0.0.1:37137/feishu/oauth/callback";
@@ -90,6 +90,7 @@ interface FeishuAuthRecord {
   expiresAt: number;
   refreshToken?: string;
   refreshTokenExpiresAt?: number;
+  authInvalidReason?: string;
 }
 
 interface FeishuApiEnvelope<T> {
@@ -172,7 +173,27 @@ function decodeSecret(value: Buffer): string {
   }
 }
 
+const FEISHU_AUTH_REVOKED_MESSAGE =
+  "飞书登录态已失效（20064），请在「本地设置 → 飞书授权」重新连接并授权飞书";
+
+function isRevokedRefreshTokenError(code: number, message: string): boolean {
+  return (
+    code === 20064 ||
+    /refresh token has been revoked|refresh token can only be used once|invalid_grant|refresh_token.*(?:invalid|expired|revoked)/i.test(
+      message,
+    )
+  );
+}
+
 function apiError(code: number, message: string): Error {
+  if (code === 1770032 || (code === 403 && /forbidden/i.test(message))) {
+    return new Error(
+      "当前飞书账号没有这篇文档的阅读权限（1770032），请联系文档所有者开通阅读权，或改用粘贴正文导入",
+    );
+  }
+  if (isRevokedRefreshTokenError(code, message)) {
+    return new Error(FEISHU_AUTH_REVOKED_MESSAGE);
+  }
   return new Error(`飞书接口错误（${code}）：${message}`);
 }
 
@@ -237,9 +258,11 @@ export class FeishuDriveService {
   }
 
   private saveAuth(record: FeishuAuthRecord): void {
-    fs.writeFileSync(this.authPath, encodeSecret(JSON.stringify(record)), {
+    const tmpPath = `${this.authPath}.tmp`;
+    fs.writeFileSync(tmpPath, encodeSecret(JSON.stringify(record)), {
       mode: 0o600,
     });
+    fs.renameSync(tmpPath, this.authPath);
   }
 
   private clearAuth(): void {
@@ -255,8 +278,9 @@ export class FeishuDriveService {
     const sameApp = Boolean(
       auth && auth.appId === this.settings.get().feishuAppId.trim(),
     );
+    const invalidReason = sameApp ? auth?.authInvalidReason : undefined;
     const connected = Boolean(
-      sameApp && auth && (auth.accessToken || auth.refreshToken),
+      sameApp && auth && !invalidReason && (auth.accessToken || auth.refreshToken),
     );
     return {
       connected,
@@ -266,6 +290,8 @@ export class FeishuDriveService {
         ? "请先填写飞书自建应用 App ID"
         : !this.settings.getFeishuAppSecret()
           ? "请先填写飞书自建应用 App Secret"
+          : invalidReason
+            ? invalidReason
             : !connected
               ? "尚未连接飞书，请点击连接并授权"
             : !updateFolderConfigured
@@ -681,29 +707,72 @@ export class FeishuDriveService {
     return destination;
   }
 
-  async readMinutesTranscript(minuteToken: string, format: "txt" | "srt", signal?: AbortSignal): Promise<string> {
+  async readMinutesTranscript(
+    minuteToken: string,
+    format: "txt" | "srt",
+    signal?: AbortSignal,
+    onProgress?: (message: string) => void,
+    attempts = 4,
+  ): Promise<string> {
     const query = new URLSearchParams({
       need_speaker: format === "txt" ? "true" : "false",
       need_timestamp: "true",
       file_format: format,
     });
-    const response = await this.fetchWithAccessToken(
-      `${FEISHU_API_BASE}/minutes/v1/minutes/${encodeURIComponent(minuteToken)}/transcript?${query.toString()}`,
-      { signal },
-      this.sourceRequest,
-    );
-    if (!response.ok) {
-      const detail = await response.text().catch(() => "");
-      throw explainMinutesPermissionError(
-        new Error(
-          `飞书妙记逐字稿下载失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`,
-        ),
-      );
+    const endpoint = `${FEISHU_API_BASE}/minutes/v1/minutes/${encodeURIComponent(minuteToken)}/transcript?${query.toString()}`;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      if (signal?.aborted) throw new Error("任务已停止");
+      const attemptTimeout = AbortSignal.timeout(60_000);
+      const attemptSignal = signal ? AbortSignal.any([signal, attemptTimeout]) : attemptTimeout;
+      try {
+        const response = await this.fetchWithAccessToken(
+          endpoint,
+          { signal: attemptSignal },
+          this.sourceRequest,
+        );
+        if (!response.ok) {
+          const detail = await response.text().catch(() => "");
+          const err = explainMinutesPermissionError(
+            new Error(
+              `飞书妙记逐字稿下载失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`,
+            ),
+          );
+          if ((response.status === 429 || response.status >= 500) && attempt < attempts) {
+            lastError = err;
+          } else {
+            throw err;
+          }
+        } else {
+          const raw = await response.text();
+          const text = this.extractTranscriptText(raw);
+          if (text.trim()) return text;
+          const emptyErr = new Error("飞书妙记没有返回可用的逐字稿");
+          if (attempt < attempts) {
+            lastError = emptyErr;
+          } else {
+            throw emptyErr;
+          }
+        }
+      } catch (error) {
+        if (signal?.aborted) throw new Error("任务已停止");
+        lastError = error;
+        const msg = error instanceof Error ? error.message : String(error);
+        const isPermanent =
+          /2091005|99991679|20064|1770032|未开通|权限|登录态已失效|尚未连接飞书|HTTP 40[134]/i.test(msg);
+        const isRetryable =
+          !isPermanent &&
+          (attemptTimeout.aborted ||
+            sourceNetworkError(error) ||
+            /HTTP (?:429|5\d\d)|timeout|timed out|aborted/i.test(msg));
+        if (!isRetryable || attempt === attempts) throw error;
+      }
+      if (attempt < attempts) {
+        onProgress?.(`飞书妙记逐字稿读取重试中 · ${attempt + 1}/${attempts}`);
+        await new Promise((resolve) => setTimeout(resolve, Math.min(2 ** (attempt - 1) * 2_000, 10_000)));
+      }
     }
-    const raw = await response.text();
-    const text = this.extractTranscriptText(raw);
-    if (!text.trim()) throw new Error("飞书妙记没有返回可用的逐字稿");
-    return text;
+    throw lastError instanceof Error ? lastError : new Error("飞书妙记逐字稿读取失败");
   }
 
   async readTextFile(fileToken: string): Promise<string> {
@@ -940,12 +1009,31 @@ export class FeishuDriveService {
     ) {
       return auth.accessToken;
     }
+    if (auth.authInvalidReason) {
+      throw new Error(auth.authInvalidReason);
+    }
     if (!auth.refreshToken) {
       throw new Error("飞书授权已过期，请重新连接飞书");
     }
     if (this.accessTokenRefresh) return this.accessTokenRefresh;
 
     this.accessTokenRefresh = (async () => {
+      // Re-read disk credentials right before rotating the single-use refresh token
+      // in case another process/window just completed a refresh.
+      const latestAuth = this.loadAuth();
+      if (
+        latestAuth &&
+        latestAuth.appId === appId &&
+        !latestAuth.authInvalidReason &&
+        latestAuth.accessToken &&
+        latestAuth.expiresAt > Date.now() + 60_000 &&
+        latestAuth.accessToken !== rejectedAccessToken
+      ) {
+        return latestAuth.accessToken;
+      }
+      const refreshTokenToUse = latestAuth?.appId === appId && latestAuth.refreshToken
+        ? latestAuth.refreshToken
+        : auth.refreshToken;
       const response = await this.sourceRequest(`${FEISHU_API_BASE}/authen/v2/oauth/token`, {
         method: "POST",
         signal: AbortSignal.timeout(30_000),
@@ -954,7 +1042,7 @@ export class FeishuDriveService {
           grant_type: "refresh_token",
           client_id: appId,
           client_secret: appSecret,
-          refresh_token: auth.refreshToken,
+          refresh_token: refreshTokenToUse,
         }),
       });
       const payload = (await response.json()) as FeishuOAuthResponse;
@@ -962,10 +1050,18 @@ export class FeishuDriveService {
         if (response.status === 429 || response.status >= 500) {
           throw new Error("飞书授权服务暂时不可用，连接凭据已保留，请稍后重试");
         }
-        throw apiError(
-          payload.code || response.status,
-          payload.error_description || payload.error || "飞书授权已失效，请重新连接",
-        );
+        const rawCode = payload.code || response.status;
+        const rawDesc = payload.error_description || payload.error || "飞书授权已失效，请重新连接";
+        if (isRevokedRefreshTokenError(rawCode, rawDesc)) {
+          this.saveAuth({
+            appId,
+            accessToken: "",
+            expiresAt: 0,
+            authInvalidReason: FEISHU_AUTH_REVOKED_MESSAGE,
+          });
+          throw new Error(FEISHU_AUTH_REVOKED_MESSAGE);
+        }
+        throw apiError(rawCode, rawDesc);
       }
       this.saveAuth({
         appId,
@@ -973,7 +1069,7 @@ export class FeishuDriveService {
         expiresAt: Date.now() + (payload.expires_in ?? 7200) * 1000,
         // Feishu may rotate the refresh token; if a response omits it, keep the
         // still-valid previous token so a transient response cannot break auto-refresh.
-        refreshToken: payload.refresh_token || auth.refreshToken,
+        refreshToken: payload.refresh_token || refreshTokenToUse,
         refreshTokenExpiresAt: payload.refresh_token_expires_in
           ? Date.now() + payload.refresh_token_expires_in * 1000
           : auth.refreshTokenExpiresAt,

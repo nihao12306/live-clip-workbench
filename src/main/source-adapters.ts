@@ -273,7 +273,7 @@ function wait(milliseconds: number): Promise<void> {
 async function fetchWithRetry(
   url: string,
   init: RequestInit,
-  attempts = 3,
+  attempts = 5,
   cookie?: string,
   request: SourceFetch = (input, options) => fetch(input, options),
   onProgress?: (message: string) => void,
@@ -289,7 +289,7 @@ async function fetchWithRetry(
           ...(cookie ? { Cookie: cookie } : {}),
           ...init.headers,
         },
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(60_000),
       });
       if (response.ok) {
         return await response.json() as TingwuResponse;
@@ -305,7 +305,7 @@ async function fetchWithRetry(
     }
     if (attempt < attempts) {
       onProgress?.(`正在重新连接听悟 · ${attempt + 1}/${attempts}`);
-      await wait(attempt * 2_000);
+      await wait(Math.min(2 ** (attempt - 1) * 2_000, 12_000));
     }
   }
   const reason =
@@ -537,7 +537,7 @@ export class TingwuSourceAdapter implements SourceAdapter {
           transId,
         }),
       },
-      3,
+      5,
       cookie,
       this.request,
       onProgress,

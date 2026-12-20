@@ -5,7 +5,7 @@ import type { CookieProvider, TingwuSourceAdapter } from './source-adapters';
 import type { FeishuDriveService } from './feishu-drive';
 import { parseSrtOrVtt } from './transcript';
 import type { TextSourceKind } from '../shared/text-selection';
-import type { SourceFetch } from './source-http';
+import { sourceNetworkError, type SourceFetch } from './source-http';
 
 export type TimedSourcePart = { startMs: number; endMs: number; text: string };
 export type TextSource = { url: string; kind: TextSourceKind };
@@ -59,22 +59,46 @@ export class TextSources {
     }
     if (source.kind === 'tingwu') return { parts: await this.tingwu.readTranscript(source.url, onProgress), cues: false };
     if (source.kind === 'feishu') {
-      const raw = await this.feishu.readMinutesTranscript(feishuMinuteTokenFromUrl(source.url)!, 'srt', AbortSignal.timeout(45_000));
+      const raw = onProgress
+        ? await this.feishu.readMinutesTranscript(feishuMinuteTokenFromUrl(source.url)!, 'srt', AbortSignal.timeout(180_000), onProgress)
+        : await this.feishu.readMinutesTranscript(feishuMinuteTokenFromUrl(source.url)!, 'srt', AbortSignal.timeout(180_000));
       const parts = subtitleParts(raw);
       if (!parts.length) throw new Error('飞书妙记没有返回带起止时间的逐字稿。请确认转写已完成，或补传 SRT 字幕。');
       return { parts, cues: true };
     }
-    return this.readQianwen(source.url);
+    return this.readQianwen(source.url, onProgress);
   }
 
-  private async readQianwen(input: string): Promise<{ parts: TimedSourcePart[]; cues: boolean }> {
-    const signal = AbortSignal.timeout(30_000);
+  private async readQianwen(
+    input: string,
+    onProgress?: (message: string) => void,
+    attempts = 4,
+  ): Promise<{ parts: TimedSourcePart[]; cues: boolean }> {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        return await this.readQianwenOnce(input, onProgress);
+      } catch (error) {
+        lastError = error;
+        const msg = error instanceof Error ? error.message : String(error);
+        const isRetryable = sourceNetworkError(error) || /HTTP (?:429|5\d\d)|timeout|timed out/i.test(msg);
+        if (!isRetryable || attempt === attempts) throw error;
+        onProgress?.(`千问转写读取重试中 · ${attempt + 1}/${attempts}`);
+        await new Promise((resolve) => setTimeout(resolve, Math.min(2 ** (attempt - 1) * 2_000, 10_000)));
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('千问回放读取失败');
+  }
+
+  private async readQianwenOnce(input: string, onProgress?: (message: string) => void): Promise<{ parts: TimedSourcePart[]; cues: boolean }> {
+    const signal = AbortSignal.timeout(45_000);
     const failed = '千问回放未提供可读取的带时间码逐字稿。请确认链接是录音转写分享、拥有访问权限，或导出 SRT/VTT 字幕后补传。';
     let url = new URL(input);
     url.hash = '';
     for (let hops = 0; hops < 5; hops++) {
       if (providerFromUrl(url.href) === 'tingwu') {
-        return { parts: await this.tingwu.readTranscript(identifyTextSource(url.href).url), cues: false };
+        const tingwuUrl = identifyTextSource(url.href).url;
+        return { parts: await (onProgress ? this.tingwu.readTranscript(tingwuUrl, onProgress) : this.tingwu.readTranscript(tingwuUrl)), cues: false };
       }
       if (!alibabaResource(url) || providerFromUrl(url.href) !== 'qianwen') throw new Error(failed);
       const cookie = await this.cookies(url.href);
@@ -95,7 +119,7 @@ export class TextSources {
         const assetUrl = new URL(asset.replaceAll('&amp;', '&').replaceAll('\\u0026', '&'), url);
         if (!alibabaResource(assetUrl)) throw new Error(failed);
         const subtitle = await this.request(assetUrl, { redirect: 'error', signal });
-        if (!subtitle.ok) throw new Error(failed);
+        if (!subtitle.ok) throw new Error(`千问字幕读取失败（HTTP ${subtitle.status}）。${failed}`);
         raw = await subtitle.text();
       }
       const parts = subtitleParts(raw);
