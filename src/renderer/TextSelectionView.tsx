@@ -164,6 +164,9 @@ export function TextSelectionView({
   const [linkFocusRanges, setLinkFocusRanges] = useState<Record<string, string>>({});
   const [linkTeachers, setLinkTeachers] = useState<Record<string, string>>({});
   const [maxCandidates, setMaxCandidates] = useState<number>(6);
+  const [regenJobId, setRegenJobId] = useState<string | null>(null);
+  const [regenCount, setRegenCount] = useState<number>(6);
+  const [resliceMaxCandidates, setResliceMaxCandidates] = useState<number>(6);
   const [historyQuery, setHistoryQuery] = useState('');
   const [teacherFilter, setTeacherFilter] = useState<string>('all');
 
@@ -193,6 +196,16 @@ export function TextSelectionView({
   const [authorizingFeishu, setAuthorizingFeishu] = useState(false);
   const [teacher, setTeacher] = useState('');
   const exportDialog = useRef<HTMLDialogElement>(null);
+  const produceDialog = useRef<HTMLDialogElement>(null);
+  const [produceTemplate, setProduceTemplate] = useState<'black_gold' | 'navy_list' | 'split_card' | 'clean'>('black_gold');
+  const [produceFraming, setProduceFraming] = useState<import('../shared/publisher').AutoProductionFramingPreset>('standard');
+  const [produceHeadline, setProduceHeadline] = useState('');
+  const [produceSubHeadline, setProduceSubHeadline] = useState('');
+  const [produceLocalSource, setProduceLocalSource] = useState('');
+  const [produceBusy, setProduceBusy] = useState(false);
+  const [produceError, setProduceError] = useState('');
+  const [produceTasks, setProduceTasks] = useState<import('../shared/publisher').AutoProductionTaskItem[]>([]);
+  const [produceQueueMinimized, setProduceQueueMinimized] = useState(false);
   const historySectionRef = useRef<HTMLDivElement>(null);
   const linkInputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -213,6 +226,20 @@ export function TextSelectionView({
   const qualityFeedback = saved && savedTopicQuality(saved);
   const dispositionFeedback = saved && savedTopicDisposition(saved);
   const comparison = clip?.initialEdit ? compareTextBody(clip, clip.initialEdit, clip) : undefined;
+
+  useEffect(() => {
+    let active = true;
+    void window.workbench.listAutoProductionTasks?.().then(tasks => {
+      if (active && Array.isArray(tasks)) setProduceTasks(tasks);
+    }).catch(() => {});
+    const unsubscribe = window.workbench.onAutoProductionTasksUpdate?.(tasks => {
+      setProduceTasks(tasks);
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, []);
 
   useEffect(() => {
     setTopicReason('');
@@ -859,23 +886,65 @@ export function TextSelectionView({
                           {item.clips.slice(0, 3).map(c => c.title || c.name).join(' · ') || item.message}
                         </p>
                       </button>
-                      <div className="ts-session-card-foot">
-                        <button
-                          type="button"
-                          className="ts-subtle-btn"
-                          disabled={running >= 3 || busy || hasRunningLink(item)}
-                          onClick={() => void perform(async () => { addJobs([await window.workbench.retryTextJob(item.id)], true); })}
-                        >
-                          {hasRunningLink(item) ? '正在生成…' : '重新生成'}
-                        </button>
-                        <button
-                          type="button"
-                          className="ts-subtle-btn danger-text"
-                          disabled={busy}
-                          onClick={() => void perform(() => deleteJob(item))}
-                        >
-                          删除
-                        </button>
+                      <div className={`ts-session-card-foot${regenJobId === item.id ? ' regen-open' : ''}`}>
+                        {regenJobId === item.id ? (
+                          <div className="ts-regen-inline">
+                            <select
+                              aria-label="重新生成条数"
+                              className="ts-regen-select"
+                              value={regenCount}
+                              disabled={busy}
+                              onChange={event => setRegenCount(Number(event.target.value) || 6)}
+                            >
+                              {[4, 5, 6, 7, 8, 9, 10, 11, 12].map(count => (
+                                <option key={count} value={count}>
+                                  {count} 条
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="ts-subtle-btn primary-text"
+                              disabled={running >= 3 || busy || hasRunningLink(item)}
+                              onClick={() => void perform(async () => {
+                                addJobs([await window.workbench.retryTextJob(item.id, regenCount)], true);
+                                setRegenJobId(null);
+                              })}
+                            >
+                              开始生成
+                            </button>
+                            <button
+                              type="button"
+                              className="ts-subtle-btn"
+                              disabled={busy}
+                              onClick={() => setRegenJobId(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="ts-subtle-btn"
+                              disabled={running >= 3 || busy || hasRunningLink(item)}
+                              onClick={() => {
+                                setRegenCount(item.maxCandidates ?? 6);
+                                setRegenJobId(item.id);
+                              }}
+                            >
+                              {hasRunningLink(item) ? '正在生成…' : '重新生成'}
+                            </button>
+                            <button
+                              type="button"
+                              className="ts-subtle-btn danger-text"
+                              disabled={busy}
+                              onClick={() => void perform(() => deleteJob(item))}
+                            >
+                              删除
+                            </button>
+                          </>
+                        )}
                       </div>
                     </article>
                   );
@@ -972,7 +1041,10 @@ export function TextSelectionView({
                 type="button"
                 className={`ts-rail-tool ${drawer === 'reslice' ? 'active' : ''}`}
                 disabled={busy || job.status === 'running'}
-                onClick={() => setDrawer(prev => (prev === 'reslice' ? null : 'reslice'))}
+                onClick={() => {
+                  setResliceMaxCandidates(job.maxCandidates ?? 6);
+                  setDrawer(prev => (prev === 'reslice' ? null : 'reslice'));
+                }}
               >
                 按时间范围重切
               </button>
@@ -1053,8 +1125,39 @@ export function TextSelectionView({
                 </div>
               )}
 
-              {/* Right: Primary Export + Frosted Popover Menu */}
+              {/* Right: Primary Export + Auto-Produce + Frosted Popover Menu */}
               <div className="ts-toolbar-right">
+                {clip && (
+                  <button
+                    type="button"
+                    className="button small secondary"
+                    disabled={busy || !sequence.length || !clip.title.trim()}
+                    onClick={() => {
+                      const tKey = (job.teacher || '').trim();
+                      try {
+                        const savedMap = JSON.parse(localStorage.getItem('liveclip_teacher_framing_v1') || '{}') as Record<string, string>;
+                        const saved = savedMap[tKey];
+                        if (saved === 'standard' || saved === 'trim_right_poster' || saved === 'clean_full') {
+                          setProduceFraming(saved);
+                          setProduceTemplate(saved === 'clean_full' ? 'clean' : 'black_gold');
+                        } else {
+                          setProduceFraming('standard');
+                          setProduceTemplate('black_gold');
+                        }
+                      } catch {
+                        setProduceFraming('standard');
+                        setProduceTemplate('black_gold');
+                      }
+                      setProduceHeadline('');
+                      setProduceSubHeadline('');
+                      setProduceLocalSource('');
+                      setProduceError('');
+                      produceDialog.current?.showModal();
+                    }}
+                  >
+                    生成成片与封面
+                  </button>
+                )}
                 {clip && (
                   <button
                     type="button"
@@ -1255,7 +1358,7 @@ export function TextSelectionView({
                     if (resliceDisabled) return;
                     void perform(async () => {
                       const ranges = resliceRanges.map(range => ({ startMs: inputTime(range.start), endMs: inputTime(range.end) }));
-                      addJobs([await window.workbench.resliceTextJob(job.id, ranges)], true);
+                      addJobs([await window.workbench.resliceTextJob(job.id, ranges, resliceMaxCandidates)], true);
                       setDrawer(null);
                       setStage('home');
                     });
@@ -1302,6 +1405,21 @@ export function TextSelectionView({
                     >
                       + 添加一段
                     </button>
+                    <label className="ts-limit-select">
+                      <span>出稿</span>
+                      <select
+                        aria-label="重切出稿条数"
+                        value={resliceMaxCandidates}
+                        disabled={busy}
+                        onChange={event => setResliceMaxCandidates(Number(event.target.value) || 6)}
+                      >
+                        {[4, 5, 6, 7, 8, 9, 10, 11, 12].map(count => (
+                          <option key={count} value={count}>
+                            {count} 条
+                          </option>
+                        ))}
+                      </select>
+                    </label>
                     <button type="submit" className="button primary small" disabled={resliceDisabled}>
                       开始按范围重切
                     </button>
@@ -1886,13 +2004,13 @@ export function TextSelectionView({
                           {selectionTouchesHook ? '取消选中开头' : '清空开头'}
                         </button>
                       )}
-                      <button type="button" className="ts-dock-btn" disabled={busy} onClick={() => mark(true)}>
-                        正文保留
-                      </button>
                       <button type="button" className="ts-dock-btn" disabled={busy} onClick={() => splitSelected()}>
                         拆出独立段
                       </button>
-                      <button type="button" className="ts-dock-btn muted" disabled={busy} onClick={() => mark(false)}>
+                      <button type="button" className="ts-dock-btn" disabled={busy} onClick={() => mark(true)}>
+                        正文保留
+                      </button>
+                      <button type="button" className="ts-dock-btn remove" disabled={busy} onClick={() => mark(false)}>
                         移出删去
                       </button>
                       <span className="ts-dock-sep" />
@@ -1999,6 +2117,302 @@ export function TextSelectionView({
           </form>
         )}
       </dialog>
+      {/* Auto Production Dialog — Clean, 1-click non-blocking background queue */}
+      <dialog ref={produceDialog} className="text-export-dialog crystal-dialog">
+        {clip && job && (
+          <form
+            onSubmit={event => {
+              event.preventDefault();
+              setProduceBusy(true);
+              setProduceError('');
+              void (async () => {
+                try {
+                  await save();
+                  const tKey = (job.teacher || '').trim();
+                  if (tKey) {
+                    try {
+                      const savedMap = JSON.parse(localStorage.getItem('liveclip_teacher_framing_v1') || '{}') as Record<string, string>;
+                      savedMap[tKey] = produceFraming;
+                      localStorage.setItem('liveclip_teacher_framing_v1', JSON.stringify(savedMap));
+                    } catch {
+                      // ignore storage error
+                    }
+                  }
+                  const effectiveTemplate = produceFraming === 'clean_full' ? 'clean' : produceTemplate;
+                  if (window.workbench.enqueueClipAutoProduction) {
+                    await window.workbench.enqueueClipAutoProduction({
+                      jobId: job.id,
+                      clipId: clip.id,
+                      templateId: effectiveTemplate,
+                      framingPreset: produceFraming,
+                      headline: produceHeadline.trim() || undefined,
+                      subHeadline: produceSubHeadline.trim() || undefined,
+                      localSourcePath: produceLocalSource.trim() || undefined,
+                    });
+                    setProduceQueueMinimized(false);
+                    setProduceHeadline('');
+                    setProduceSubHeadline('');
+                    setProduceLocalSource('');
+                    produceDialog.current?.close();
+                  } else {
+                    await window.workbench.produceClipAuto({
+                      jobId: job.id,
+                      clipId: clip.id,
+                      templateId: effectiveTemplate,
+                      framingPreset: produceFraming,
+                      headline: produceHeadline.trim() || undefined,
+                      subHeadline: produceSubHeadline.trim() || undefined,
+                      localSourcePath: produceLocalSource.trim() || undefined,
+                    });
+                    produceDialog.current?.close();
+                  }
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  setProduceError(msg.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, ''));
+                } finally {
+                  setProduceBusy(false);
+                }
+              })();
+            }}
+          >
+            <h2>自动出片与双封面</h2>
+            <p className="ts-muted">
+              后台自动按你的定稿精准剪成成片、配齐动效字幕与白描边竖/横双封面，并存入独立文件夹。点完即可继续选下一条，不用干等。
+            </p>
+            <label>
+              老师机位与画面构图（自动按老师记住）
+              <select
+                value={produceFraming}
+                disabled={produceBusy}
+                onChange={e => {
+                  const v = e.target.value as typeof produceFraming;
+                  setProduceFraming(v);
+                  setProduceTemplate(v === 'clean_full' ? 'clean' : 'black_gold');
+                }}
+              >
+                <option value="standard">标准去顶部海报（常规竖屏直播间，推荐）</option>
+                <option value="trim_right_poster">去顶部＋右侧贴片（自动裁净右侧红白排期条）</option>
+                <option value="clean_full">原画干净机位（适合曾老师等无顶部海报画面）</option>
+              </select>
+            </label>
+            <p className="ts-muted" style={{ margin: '-4px 0 4px', fontSize: 12.5 }}>
+              自动套用该老师在「审阅 → 美颜底表」保存的自然美颜参数（正片＋双封面同步生效）。
+            </p>
+            <details style={{ marginTop: 4 }}>
+              <summary style={{ cursor: 'pointer', fontSize: 13, opacity: 0.78, userSelect: 'none' }}>
+                更多选项（微调封面标题 / 改选本地视频）
+              </summary>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+                <label>
+                  封面主标题（留空自动生成）
+                  <input
+                    value={produceHeadline}
+                    disabled={produceBusy}
+                    placeholder={clip.title}
+                    onChange={e => setProduceHeadline(e.target.value)}
+                  />
+                </label>
+                <label>
+                  封面副标题（选填）
+                  <input
+                    value={produceSubHeadline}
+                    disabled={produceBusy}
+                    placeholder="留空自动提炼吸睛短句"
+                    onChange={e => setProduceSubHeadline(e.target.value)}
+                  />
+                </label>
+                <label>
+                  改用本地原片视频（在线读取失败时再选）
+                  <div className="input-action">
+                    <input
+                      value={produceLocalSource}
+                      readOnly
+                      placeholder="默认自动读取回放，无需手动下载"
+                    />
+                    <button
+                      type="button"
+                      disabled={produceBusy}
+                      onClick={() => {
+                        void window.workbench.selectFiles({ type: 'video', multiple: false }).then(files => {
+                          if (files[0]) setProduceLocalSource(files[0]);
+                        });
+                      }}
+                    >
+                      选本地视频
+                    </button>
+                  </div>
+                </label>
+              </div>
+            </details>
+            {produceError && <p className="ts-banner error" role="alert">{produceError}</p>}
+            <div className="ts-dialog-actions">
+              <button
+                type="button"
+                className="button ghost"
+                disabled={produceBusy}
+                onClick={() => produceDialog.current?.close()}
+              >
+                取消
+              </button>
+              <button type="submit" className="ts-primary-cta small" disabled={produceBusy}>
+                {produceBusy ? '正在加入队列…' : '开始后台出片'}
+              </button>
+            </div>
+          </form>
+        )}
+      </dialog>
+      {/* Floating Non-Blocking Background Production Queue */}
+      {produceTasks.length > 0 && (
+        <aside
+          aria-label="后台出片队列"
+          style={{
+            position: 'fixed',
+            right: 22,
+            bottom: 22,
+            width: produceQueueMinimized ? 236 : 368,
+            maxHeight: '52vh',
+            overflowY: 'auto',
+            zIndex: 60,
+            borderRadius: 18,
+            padding: produceQueueMinimized ? '10px 14px' : '14px 16px',
+            background: 'var(--crystal-surface, rgba(255, 255, 255, 0.92))',
+            backdropFilter: 'blur(24px)',
+            WebkitBackdropFilter: 'blur(24px)',
+            border: '1px solid var(--crystal-border, rgba(148, 163, 184, 0.35))',
+            boxShadow: '0 14px 38px rgba(15, 23, 42, 0.18)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <strong style={{ fontSize: 13.5 }}>
+              后台出片（{produceTasks.filter(t => t.status === 'running' || t.status === 'queued').length > 0
+                ? `进行中 ${produceTasks.filter(t => t.status === 'running' || t.status === 'queued').length}`
+                : `已完成 ${produceTasks.filter(t => t.status === 'done').length}`}）
+            </strong>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {!produceQueueMinimized && produceTasks.some(t => t.status === 'done' || t.status === 'failed' || t.status === 'canceled') && (
+                <button
+                  type="button"
+                  className="button ghost small"
+                  style={{ padding: '2px 8px', fontSize: 12 }}
+                  onClick={() => void window.workbench.clearFinishedAutoProductionTasks?.()}
+                >
+                  清空已结束
+                </button>
+              )}
+              <button
+                type="button"
+                className="button ghost small"
+                style={{ padding: '2px 8px', fontSize: 12 }}
+                onClick={() => setProduceQueueMinimized(v => !v)}
+              >
+                {produceQueueMinimized ? '展开' : '收起'}
+              </button>
+            </div>
+          </div>
+          {!produceQueueMinimized && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+              {produceTasks.map(task => (
+                <div
+                  key={task.id}
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 12,
+                    background: 'rgba(148, 163, 184, 0.1)',
+                    border: '1px solid rgba(148, 163, 184, 0.18)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {task.teacher} · {task.title}
+                    </span>
+                    <span style={{ fontSize: 12, opacity: 0.72, whiteSpace: 'nowrap' }}>
+                      {task.status === 'running'
+                        ? `${Math.max(0, Math.min(100, Math.round(task.percent)))}%`
+                        : task.status === 'queued'
+                          ? '排队中'
+                          : task.status === 'done'
+                            ? '已完成'
+                            : task.status === 'canceled'
+                              ? '已取消'
+                              : '失败'}
+                    </span>
+                  </div>
+                  {(task.status === 'running' || task.status === 'queued') && (
+                    <>
+                      <div style={{ fontSize: 12, opacity: 0.78 }}>{task.message}</div>
+                      <div style={{ height: 5, borderRadius: 999, background: 'rgba(148, 163, 184, 0.22)', overflow: 'hidden' }}>
+                        <div
+                          style={{
+                            width: `${Math.max(4, Math.min(100, task.percent))}%`,
+                            height: '100%',
+                            borderRadius: 999,
+                            background: 'linear-gradient(90deg, #2563eb, #3b82f6)',
+                            transition: 'width 0.35s ease',
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="button ghost small"
+                          style={{ padding: '2px 8px', fontSize: 12 }}
+                          onClick={() => void window.workbench.cancelAutoProductionTask?.(task.id)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {task.status === 'done' && task.result && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 12, color: '#059669' }}>{task.message}</span>
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          style={{ padding: '3px 10px', fontSize: 12 }}
+                          onClick={() => void window.workbench.openPath(task.result!.outputDir)}
+                        >
+                          打开文件夹
+                        </button>
+                      </div>
+                      {task.result.assetUsageSummary && (
+                        <span style={{ fontSize: 11.5, color: '#475569' }}>
+                          素材：{task.result.assetUsageSummary}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {task.status === 'failed' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <span style={{ fontSize: 12, color: '#dc2626', wordBreak: 'break-word' }}>{task.error || task.message}</span>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          style={{ padding: '3px 10px', fontSize: 12 }}
+                          onClick={() => {
+                            void window.workbench.enqueueClipAutoProduction?.({
+                              jobId: task.jobId,
+                              clipId: task.clipId,
+                              templateId: task.templateId,
+                            });
+                          }}
+                        >
+                          重试
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </aside>
+      )}
     </section>
   );
 }

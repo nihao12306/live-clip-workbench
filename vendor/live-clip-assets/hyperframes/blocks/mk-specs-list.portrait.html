@@ -1,0 +1,162 @@
+<template>
+  <div id="root" data-composition-id="hf-card-mk-specs-list" data-width="1080" data-height="1920" data-duration="8" data-composition-variables='[{"id":"title","label":"标题","type":"string","default":"填报前核对四项"},{"id":"subtitle","label":"副标题","type":"string","default":"志愿填报准备清单"},{"id":"data","label":"数据（JSON 文本）","type":"string","default":"[{\"label\":\"选科要求\",\"value\":\"核对院校与专业限制\"},{\"label\":\"招生章程\",\"value\":\"确认身体条件与单科要求\"},{\"label\":\"近年位次\",\"value\":\"对照同省同批次数据\"},{\"label\":\"志愿梯度\",\"value\":\"按冲、稳、保分组\"}]"},{"id":"scale","label":"缩放（0.35–1）","type":"number","default":1},{"id":"position","label":"卡片位置","type":"string","default":"center"},{"id":"camera","label":"镜头","type":"enum","default":"auto","options":[{"value":"auto","label":"按卡片默认"},{"value":"on","label":"启用"},{"value":"off","label":"关闭"}]},{"id":"background","label":"背景","type":"color","default":"#f2ede3"},{"id":"foreground","label":"正文","type":"color","default":"#212621"},{"id":"muted","label":"次要文字","type":"color","default":"#536057"},{"id":"accent","label":"强调色","type":"color","default":"#a44735"},{"id":"secondary","label":"辅助色","type":"color","default":"#3e6b63"}]'>
+    <div class="hfc-surface"></div>
+    <style>
+      .hfc-surface { position:absolute; inset:0; overflow:hidden; box-sizing:border-box; font-family:'Microsoft YaHei','Noto Sans CJK SC',sans-serif; color:var(--foreground); background:var(--background); font-variant-numeric:tabular-nums; }
+      .hfc-surface *, .hfc-surface *::before, .hfc-surface *::after { box-sizing:border-box; }
+      .hfc-camera { position:absolute; inset:0; transform-origin:center center; }
+      .hfc-box { padding:110px 205px; }
+      .hfc-head h1 { font-size:75px; line-height:1.13; margin:0; font-weight:700; overflow-wrap:anywhere; }
+      .hfc-head p { font-size:29px; line-height:1.4; margin:18px 0 0; color:var(--muted); }
+      .rows { margin-top:40px; width:100%; }
+      .row { position:relative; display:grid; grid-template-columns:360px 1fr; gap:35px; align-items:baseline; min-height:83px; padding:17px 16px; font-size:38px; }
+      .row-rule { position:absolute; height:2px; bottom:0; left:0; right:0; transform-origin:left; background:color-mix(in srgb,var(--muted) 28%,transparent); }
+      .row b { color:var(--accent); overflow-wrap:anywhere; } .row span { color:var(--foreground); overflow-wrap:anywhere; }
+      .hfc-box { padding:250px 90px 215px; }
+      .hfc-head h1 { font-size:73px; }
+      .hfc-head p { font-size:34px; margin-top:25px; }
+      .number { font-size:230px; margin-top:150px; } .track { width:100%; margin-top:54px; } .caption { font-size:43px; }
+      .rows { margin-top:88px; } .row { grid-template-columns:250px 1fr; gap:25px; min-height:135px; padding:25px 12px; font-size:40px; }
+      .plot { margin-top:87px; } .plot svg { height:930px; } .plot svg text { font-size:28px; } .legend { margin-left:103px; font-size:31px; }
+      .period { position:static; margin-top:85px; text-align:right; } .rank { margin-top:38px; } .rank-row { grid-template-columns:45px 136px minmax(0,1fr) 148px; gap:14px; font-size:35px; }
+      .flow { width:900px; height:930px; margin-top:90px; } .flow-node { width:300px; height:110px; font-size:38px; } .flow-question { width:720px; height:100px; }
+      .hfc-box:has(.lower-source) { left:90px; bottom:320px; padding:0; } .hfc-head:has(.lower-source) { max-width:880px; } .lower-source { font-size:27px; }
+      .thread { width:100%; margin-top:80px; gap:34px; } .comment { padding:25px 27px; min-height:155px; } .message { font-size:39px; }
+    </style>
+    <script>
+(function setup(schema, build, portrait, motion) {
+  const defaults = Object.fromEntries(schema.map(field=>[field.id,field.default]));
+  const v = {...defaults,...(window.__hyperframes?.getVariables?.() ?? {})};
+  const root = document.querySelector(".hfc-surface");
+  const anchors = {
+    "top-left":"left top","top":"center top","top-right":"right top",
+    "left":"left center","center":"center","right":"right center",
+    "bottom-left":"left bottom","bottom":"center bottom","bottom-right":"right bottom"
+  };
+  root.style.transformOrigin = anchors[v.position] ?? anchors.center;
+  root.style.transform = "scale("+(Number.isFinite(v.scale)?Math.min(1,Math.max(.35,v.scale)):1)+")";
+  const tl = gsap.timeline({paused:true});
+  const duration = 8;
+  let data;
+  try { data = JSON.parse(v.data); } catch { data = JSON.parse(defaults.data); }
+  for (const key of ["background","foreground","muted","accent","secondary"]) {
+    const value = CSS.supports("color",v[key]) ? v[key] : defaults[key];
+    root.style.setProperty("--"+key,value);
+  }
+  function make(tag,classes,parent,text,prepend=false) {
+    const el = document.createElement(tag);
+    if (classes) el.className = classes;
+    if (text !== undefined) el.textContent = text;
+    if (prepend) parent.prepend(el); else parent.append(el);
+    return el;
+  }
+  function svg(tag,attrs,parent) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg",tag);
+    for (const [key,value] of Object.entries(attrs)) el.setAttribute(key,value);
+    parent?.append(el);
+    return el;
+  }
+  const n = (value,fallback=0) => Number.isFinite(value) ? Math.max(0,value) : fallback;
+  const svgText = (parent,text,attrs) => {
+    const el = svg("text",attrs,parent);
+    el.textContent = text;
+    return el;
+  };
+  const camera = make("div","hfc-camera",root);
+  const box = make("div","hfc-box",camera);
+  const head = make("div","hfc-head",box);
+  make("h1","",head,v.title);
+  if (v.subtitle) make("p","subtitle",head,v.subtitle);
+  function plot(labels,left,right,leftUnit,rightUnit,dual,leftLimit,rightLimit) {
+    labels = labels.slice(0,12);
+    const plot = make("div","plot",box);
+    const legend = make("div","legend",plot);
+    const chart = svg("svg",{viewBox:portrait?"0 0 900 930":"0 0 1450 580","aria-hidden":"true"},plot);
+    const bottom=portrait?785:479, top=52, axisLeft=portrait?103:110, axisRight=portrait?795:1338;
+    const x = i=>axisLeft+(axisRight-axisLeft)*(i+.5)/labels.length;
+    const limit = (values,given)=>{
+      const peak=Math.max(0,...values.map(value=>n(value)));
+      if (n(given)>0 && given>=peak) return given;
+      if (peak===0) return 4;
+      const target=peak*1.12/4;
+      const magnitude=10**Math.floor(Math.log10(target));
+      const step=[1,2,2.5,5,10].find(value=>value*magnitude>=target)*magnitude;
+      return step*4;
+    };
+    const leftMax=dual?limit(left,leftLimit):limit([...left,...(right??[])]);
+    const rightMax=dual?limit(right,rightLimit):leftMax;
+    const y = (value,max)=>bottom-(bottom-top)*n(value)/max;
+    const tickFormat = new Intl.NumberFormat("zh-CN",{maximumFractionDigits:1});
+    for (let i=0;i<=4;i++) {
+      const yy=bottom-(bottom-top)*i/4;
+      svg("line",{x1:axisLeft,x2:axisRight,y1:yy,y2:yy,stroke:"var(--muted)","stroke-opacity":i===0?.55:.22},chart);
+      svgText(chart,tickFormat.format(leftMax*i/4)+leftUnit,{x:axisLeft-20,y:yy+8,"text-anchor":"end"});
+      if (dual) svgText(chart,tickFormat.format(rightMax*i/4)+rightUnit,{x:axisRight+20,y:yy+8,"text-anchor":"start"});
+    }
+    labels.forEach((label,index)=>{
+      const x0=x(index),y0=bottom+49;
+      const attrs={x:x0,y:y0,"text-anchor":"middle"};
+      if (portrait && labels.length>6) {
+        attrs.transform="rotate(-45 "+x0+" "+y0+")";
+        attrs["text-anchor"]="end";
+      }
+      svgText(chart,label,attrs);
+    });
+    tl.fromTo(chart,{opacity:0},{opacity:1,duration:.37,ease:"power2.out"},.15);
+    return {labels,leftMax,rightMax,x,y,bottom,num:n,svg:(tag,attrs)=>svg(tag,attrs,chart),
+      legend(label,color,at) {
+        const key=make("span","legend-key",legend);
+        const dot=make("i","",key);
+        dot.style.background=color;
+        make("span","",key,label);
+        tl.fromTo(key,{opacity:0},{opacity:1,duration:.31,ease:"power2.out"},at);
+      }};
+  }
+  function polyline(p,values,max,color,at,lower) {
+    const points=p.labels.map((_,i)=>[p.x(i),p.y(values[i],max)]);
+    const d=points.map(([x,y],i)=>(i===0?"M":"L")+x+" "+y).join(" ");
+    const path=p.svg("path",{d,stroke:color,"stroke-width":6,fill:"none","stroke-linejoin":"round","stroke-linecap":"round"});
+    const length=points.slice(1).reduce((total,[x,y],i)=>total+Math.hypot(x-points[i][0],y-points[i][1]),0);
+    const drawing=1.58;
+    tl.fromTo(path,{strokeDasharray:length,strokeDashoffset:length},{strokeDashoffset:0,duration:drawing,ease:"none"},at);
+    p.labels.forEach((_,i)=>{
+      const x=p.x(i), y=p.y(values[i],max);
+      const dot=p.svg("circle",{cx:x,cy:y,r:8.5,fill:color});
+      const value=p.svg("text",{x,y:y+(lower?39:-18),"text-anchor":"middle"});
+      value.textContent=values[i];
+      const arrival=at+drawing*points.slice(1,i+1).reduce((total,[px,py],j)=>total+Math.hypot(px-points[j][0],py-points[j][1]),0)/length;
+      tl.fromTo(dot,{attr:{r:3},opacity:0},{attr:{r:8.5},opacity:1,duration:.23,ease:"power2.out"},arrival);
+      tl.fromTo(value,{opacity:0},{opacity:1,duration:.28,ease:"power2.out"},arrival+.05);
+    });
+  }
+  if (motion.head!=="mask") {
+    const from=motion.head==="lift"?{opacity:0,y:15}:{opacity:0};
+    tl.fromTo(head,from,{opacity:1,y:0,duration:.36,ease:"power2.out"},.01);
+  }
+  build({box,head,data,v,tl,make,svg,n,plot,polyline,portrait});
+  if (v.camera==="on" || (v.camera==="auto" && motion.push)) {
+    const move=motion.push ?? {at:.5,seconds:1.9,scale:1.035,x:0,y:0};
+    tl.fromTo(camera,{scale:1,x:0,y:0},{
+      scale:move.scale,x:move.x,y:move.y,duration:move.seconds,ease:"sine.inOut",
+    },move.at);
+  }
+  tl.to(box,{opacity:0,duration:.34,ease:"power2.in"},duration-.35);
+  tl.to({},{duration:.01},duration-.01);
+  window.__timelines ??= {};
+  window.__timelines["hf-card-mk-specs-list"] = tl;
+})([{"id":"title","label":"标题","type":"string","default":"填报前核对四项"},{"id":"subtitle","label":"副标题","type":"string","default":"志愿填报准备清单"},{"id":"data","label":"数据（JSON 文本）","type":"string","default":"[{\"label\":\"选科要求\",\"value\":\"核对院校与专业限制\"},{\"label\":\"招生章程\",\"value\":\"确认身体条件与单科要求\"},{\"label\":\"近年位次\",\"value\":\"对照同省同批次数据\"},{\"label\":\"志愿梯度\",\"value\":\"按冲、稳、保分组\"}]"},{"id":"scale","label":"缩放（0.35–1）","type":"number","default":1},{"id":"position","label":"卡片位置","type":"string","default":"center"},{"id":"camera","label":"镜头","type":"enum","default":"auto","options":[{"value":"auto","label":"按卡片默认"},{"value":"on","label":"启用"},{"value":"off","label":"关闭"}]},{"id":"background","label":"背景","type":"color","default":"#f2ede3"},{"id":"foreground","label":"正文","type":"color","default":"#212621"},{"id":"muted","label":"次要文字","type":"color","default":"#536057"},{"id":"accent","label":"强调色","type":"color","default":"#a44735"},{"id":"secondary","label":"辅助色","type":"color","default":"#3e6b63"}], function list({box,data,make,tl}) {
+  const rows = make("div","rows",box);
+  data.slice(0,6).forEach((item,index)=>{
+    const row = make("div","row",rows);
+    const label=make("b","",row,item.label);
+    const value=make("span","",row,item.value);
+    const rule=make("i","row-rule",row);
+    const at=.28+index*.29;
+    tl.fromTo(rule,{scaleX:0},{scaleX:1,duration:.46,ease:"power2.out"},at);
+    tl.fromTo(label,{opacity:0,x:-16},{opacity:1,x:0,duration:.32,ease:"power2.out"},at+.07);
+    tl.fromTo(value,{opacity:0,y:8},{opacity:1,y:0,duration:.38,ease:"power2.out"},at+.18);
+  });
+}, true, {"head":"fade","hint":"分隔线依次展开，每行先显示关键词，再补说明。"});
+    </script>
+  </div>
+</template>

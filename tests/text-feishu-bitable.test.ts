@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   computeNextPublishSlot,
   DEFAULT_FEISHU_BITABLE_CONFIG,
+  findUniqueSimilarTeacherName,
   stableClipUid,
   syncExportToFeishuBitables,
   type FeishuBitableClient,
@@ -233,5 +234,96 @@ describe('导出到飞书后写入排期表（剪辑进度留空）并同步表�
     expect(createdRowsByTable.tblNewSched[0]['排期占用状态']).toBe('待安排');
     // Performance table only creates 4 clean columns (with clip_uid for anti-breakage)
     expect(createdFieldsByTable.tblNewPerf.map(f => f.name)).toEqual(['出镜老师', '视频标题', 'clip_uid', '文字稿']);
+  });
+
+  it('唯一相似名自动吸附（避开大小号与多候选歧义）', () => {
+    const options = [
+      '胡老师',
+      '江苏苗老师',
+      '广东艾老师',
+      '文科周老师',
+      '周老师（小号）',
+      '袁老师',
+    ];
+    expect(findUniqueSimilarTeacherName('苗老师', options)).toBe('江苏苗老师');
+    expect(findUniqueSimilarTeacherName('艾老师', options)).toBe('广东艾老师');
+    // Ambiguous: matches both 文科周老师 and 周老师（小号）
+    expect(findUniqueSimilarTeacherName('周老师', options)).toBeUndefined();
+    // Small account must NEVER merge into big account
+    expect(findUniqueSimilarTeacherName('袁老师（小号）', options)).toBeUndefined();
+  });
+
+  it('支持刘老师「周更4~5条(一/二/四/五/日)」解析，且无节奏老师在启用兜底时自动排到次日 18:00', () => {
+    const nowMs = Date.parse('2026-12-20T16:00:00+08:00'); // Sunday
+    const rows = [
+      { fields: { 出镜老师: '刘老师', 更新节奏: '周更4~5条(一/二/四/五/日)', 排期占用状态: '资料待补', 计划发布时间: Date.parse('2026-12-14T18:00:00+08:00') } },
+      { fields: { 出镜老师: '锐哥', 排期占用状态: '资料待补', 计划发布时间: Date.parse('2026-12-22T18:00:00+08:00') } },
+    ];
+    // Anchor is Sunday 2026-12-20 -> next matching weekday (一) is 2026-12-21
+    expect(computeNextPublishSlot(rows, '刘老师', [], nowMs)?.formattedDate).toBe('2026/12/21');
+    // Without cadence, fallbackDaily schedules to +1 day after teacher's latest existing date (2026-12-23)
+    const fallback = computeNextPublishSlot(rows, '锐哥', [], nowMs, { fallbackDaily: true });
+    expect(fallback?.formattedDate).toBe('2026/12/23');
+    expect(fallback?.usedFallback).toBe(true);
+    expect(fallback?.cadence).toBe('');
+  });
+
+  it('排期表写入自动对齐唯一相似名、兜底上日历，并自动重试偶发限流失败（永久 20064 不重试）', async () => {
+    const scheduleRows: Array<{ record_id: string; fields: Record<string, unknown> }> = [
+      {
+        record_id: 'rec_miao_old',
+        fields: { 出镜老师: '江苏苗老师', 排期占用状态: '资料待补', 计划发布时间: Date.parse('2026-12-25T18:00:00+08:00') },
+      },
+    ];
+    let createAttempts = 0;
+    const client: FeishuBitableClient = {
+      listBitableFields: vi.fn(async () => [
+        { field_id: 'f_teacher', field_name: '出镜老师', type: 3, property: { options: [{ name: '江苏苗老师' }, { name: '胡老师' }] } },
+        { field_id: 'f_title', field_name: '视频标题', type: 1 },
+        { field_id: 'f_uid', field_name: 'clip_uid', type: 1 },
+        { field_id: 'f_status', field_name: '排期占用状态', type: 1 },
+        { field_id: 'f_date', field_name: '计划发布时间', type: 5 },
+        { field_id: 'f_text', field_name: '文字稿', type: 1 },
+      ]),
+      createBitableField: vi.fn(async (_app, _tbl, name, type = 1) => ({ field_id: `f_${name}`, field_name: name, type })),
+      updateBitableField: vi.fn(),
+      listBitableRecords: vi.fn(async () => scheduleRows),
+      createBitableRecord: vi.fn(async (_app, _tbl, fields) => {
+        createAttempts += 1;
+        if (createAttempts === 1) throw new Error('HTTP 429 rate limit exceeded');
+        scheduleRows.push({ record_id: 'rec_miao_new', fields });
+        return { record_id: 'rec_miao_new' };
+      }),
+      updateBitableRecord: vi.fn(),
+    };
+
+    const res = await syncExportToFeishuBitables(client, {
+      clip: sampleClip({ id: 'clip-miao-1', title: '江苏苗老师新切片' }),
+      teacher: '苗老师',
+      config: { performanceEnabled: false },
+    });
+    expect(res.scheduleSynced).toBe(true);
+    expect(createAttempts).toBe(2);
+    expect(scheduleRows[1].fields['出镜老师']).toBe('江苏苗老师');
+    expect(scheduleRows[1].fields['计划发布时间']).toBe(Date.parse('2026-12-26T18:00:00+08:00'));
+    expect(res.message).toContain('已自动对齐至「江苏苗老师」');
+    expect(res.message).toContain('默认顺延');
+    // Must not have added duplicate "苗老师" select option
+    expect(client.updateBitableField).not.toHaveBeenCalled();
+
+    // Permanent auth error 20064 must fail immediately without retrying
+    const authFailClient: FeishuBitableClient = {
+      ...client,
+      listBitableFields: vi.fn(async () => {
+        throw new Error('飞书登录态已失效（20064）');
+      }),
+    };
+    const authRes = await syncExportToFeishuBitables(authFailClient, {
+      clip: sampleClip(),
+      teacher: '胡老师',
+      config: { performanceEnabled: false },
+    });
+    expect(authRes.scheduleSynced).toBe(false);
+    expect(authFailClient.listBitableFields).toHaveBeenCalledTimes(1);
   });
 });

@@ -40,6 +40,8 @@ import { prepareCandidateSubtitleSync } from "../shared/subtitle-sync";
 import { formatDuration, toFileUrl } from "../shared/utils";
 import { TextSelectionView } from "./TextSelectionView";
 import { TeacherRulesView } from "./TeacherRulesView";
+import { PublishView } from "./PublishView";
+import { ReviewStudioView } from "./ReviewStudioView";
 import bgWeatherSunnyUrl from "./assets/bg-weather-sunny.jpg";
 import bgWeatherCloudyUrl from "./assets/bg-weather-cloudy.jpg";
 import bgWeatherRainyUrl from "./assets/bg-weather-rainy.jpg";
@@ -67,7 +69,7 @@ const WEATHER_BACKDROPS: Record<WeatherScene, string> = {
   night: bgWeatherNightUrl,
 };
 
-type View = "accounts" | "settings" | "text-selection";
+type View = "accounts" | "settings" | "text-selection" | "review" | "publish";
 type UiTheme = "light" | "dark";
 const THEME_STORAGE_KEY = "live-clip-workbench-theme-v1";
 type Toast = { kind: "success" | "error" | "info"; text: string };
@@ -626,6 +628,22 @@ function App() {
             <span>文字选稿</span>
           </button>
           <button
+            className={view === "review" ? "active" : ""}
+            title="审阅"
+            onClick={() => setView("review")}
+          >
+            <Icon name="play" size={20} />
+            <span>审阅</span>
+          </button>
+          <button
+            className={view === "publish" ? "active" : ""}
+            title="发布"
+            onClick={() => setView("publish")}
+          >
+            <Icon name="upload" size={20} />
+            <span>发布</span>
+          </button>
+          <button
             className={view === "accounts" ? "active" : ""}
             title="老师规则"
             onClick={() => setView("accounts")}
@@ -727,6 +745,19 @@ function App() {
             onAccountsChanged={refresh}
             onStageChange={(stage) => setEditorFocused(stage === "editor")}
             weatherCaption={weatherCaption}
+          />
+        </div>
+        <div hidden={view !== "review"}>
+          <ReviewStudioView
+            active={view === "review"}
+            notify={notify}
+          />
+        </div>
+        <div hidden={view !== "publish"}>
+          <PublishView
+            active={view === "publish"}
+            accounts={snapshot.accounts}
+            notify={notify}
           />
         </div>
         {view === "settings" && (
@@ -3952,19 +3983,23 @@ function SettingsView({
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
   const [testingModel, setTestingModel] = useState(false);
+  const [shareStatus, setShareStatus] = useState<import("../shared/types").ShareConnectionStatus | null>(null);
+  const [reconnectingShare, setReconnectingShare] = useState(false);
   useEffect(() => {
     void Promise.all([
       window.workbench.getSettings(),
       window.workbench.getFeishuStatus(),
       window.workbench.getFeishuReplayWatchState?.(),
       window.workbench.getFeishuBitableTargets(),
-    ]).then(([savedSettings, status, watch, targets]) => {
+      window.workbench.getShareStorageStatus?.(),
+    ]).then(([savedSettings, status, watch, targets, share]) => {
       setSettings(savedSettings);
       setFeishuStatus(status);
       setWatchState(watch ?? null);
       setBitableTargets(targets);
       setScheduleTableUrl(targets.schedule.url ?? "");
       setPerfTableUrl(targets.performance.url ?? "");
+      setShareStatus(share ?? null);
     });
     const timer = window.setInterval(() => {
       void window.workbench.getFeishuReplayWatchState().then(setWatchState).catch(() => {});
@@ -3982,9 +4017,48 @@ function SettingsView({
         <div className="loading">正在读取本地设置…</div>
       </div>
     );
-  const chooseDir = async (key: "workspacePath" | "feishuSyncPath") => {
+  const chooseDir = async (key: "workspacePath" | "feishuSyncPath" | "clipShareRootPath") => {
     const paths = await window.workbench.selectFiles({ type: "directory" });
-    if (paths[0]) setSettings({ ...settings, [key]: paths[0] });
+    if (!paths[0]) return;
+    if (key === "clipShareRootPath") {
+      let detectedRemote = "";
+      try {
+        detectedRemote = (await window.workbench.detectShareRemoteUrl(paths[0])) || "";
+      } catch {
+        // Ignore auto-detect errors; user can still edit manually.
+      }
+      setSettings({
+        ...settings,
+        clipShareRootPath: paths[0],
+        ...(detectedRemote ? { clipShareRemoteUrl: detectedRemote } : {}),
+      });
+      return;
+    }
+    setSettings({ ...settings, [key]: paths[0] });
+  };
+  const reconnectShare = async () => {
+    setReconnectingShare(true);
+    try {
+      const saved = await window.workbench.saveSettings({
+        ...settings,
+        apiKey: apiKey || undefined,
+        feishuAppSecret: feishuAppSecret || undefined,
+      });
+      setSettings(saved);
+      const nextStatus = await window.workbench.reconnectShareStorage(saved.clipShareRemoteUrl);
+      setShareStatus(nextStatus);
+      notify({
+        kind: nextStatus.connected ? "success" : "error",
+        text: nextStatus.message,
+      });
+    } catch (error) {
+      notify({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setReconnectingShare(false);
+    }
   };
   const save = async () => {
     try {
@@ -3998,6 +4072,7 @@ function SettingsView({
       setApiKey("");
       setFeishuAppSecret("");
       setFeishuStatus(await window.workbench.getFeishuStatus());
+      setShareStatus(await window.workbench.getShareStorageStatus());
       notify({ kind: "success", text: "本地设置已保存" });
       await onSettingsSaved();
     } catch (error) {
@@ -4550,6 +4625,55 @@ function SettingsView({
                 </button>
               </div>
             </Field>
+            <Field label="成片共享盘根目录（Windows 共享盘映射路径，如 Z:\切片 或 /Volumes/切片）">
+              <div className="input-action">
+                <input
+                  value={settings.clipShareRootPath ?? ""}
+                  readOnly
+                  placeholder="未设置（可在「发布」页直接选择）"
+                />
+                <button onClick={() => void chooseDir("clipShareRootPath")}>
+                  选择目录
+                </button>
+              </div>
+            </Field>
+            <Field
+              label="共享盘网络地址（掉盘后后台静默自动重连，不含密码）"
+              hint="密码由系统钥匙串 / Windows 凭据保存，工作台绝不存明文密码；已挂载时会自动识别。"
+            >
+              <input
+                value={settings.clipShareRemoteUrl ?? ""}
+                onChange={(e) =>
+                  setSettings({ ...settings, clipShareRemoteUrl: e.target.value })
+                }
+                placeholder="留空自动识别已连接的团队共享盘"
+              />
+            </Field>
+            {settings.clipShareRootPath ? (
+              <div className="post-approval" style={{ marginTop: -4, marginBottom: 8 }}>
+                <small
+                  className="settings-note"
+                  style={{
+                    color: shareStatus?.connected ? "#10b981" : "#d97706",
+                    fontWeight: 500,
+                  }}
+                >
+                  {shareStatus?.connected
+                    ? "● 共享盘已连接"
+                    : `● 共享盘未连接 · ${shareStatus?.message || "可点右侧重试连接"}`}
+                </small>
+                {!shareStatus?.connected ? (
+                  <button
+                    type="button"
+                    className="button small secondary"
+                    disabled={reconnectingShare}
+                    onClick={() => void reconnectShare()}
+                  >
+                    {reconnectingShare ? "正在重连…" : "重新连接"}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             <div className="post-approval">
               <button className="button secondary" onClick={() => void checkUpdate()}>
                 检查更新

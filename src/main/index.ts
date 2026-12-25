@@ -74,6 +74,23 @@ import {
   isFeishuDocUrl,
 } from "./feishu-drive";
 import { FeishuReplayWatcher } from "./feishu-replay-watcher";
+import { PublisherService } from "./publisher-service";
+import { AutoProductionService } from "./auto-production";
+import { JianyingReviewService } from "./jianying-review-service";
+import { LocalMediaServer } from "./local-media-server";
+import { ShareStorageService } from "./share-storage";
+import type {
+  AutoProductionRequest,
+  DueSlotActionRequest,
+  PublisherPlatform,
+  ReserveSlotsRequest,
+  StartPublishRequest,
+} from "../shared/publisher";
+import type {
+  JianyingReviewPatchV1,
+  PollJianyingTaskInput,
+  TeacherBeautyProfile,
+} from "../shared/jianying-review";
 import { TeacherRulesService } from "./teacher-rules-service";
 import type {
   TeacherRuleProposalChange,
@@ -122,12 +139,22 @@ let textWorkbench: TextWorkbench;
 let textFeishuExporter: TextFeishuExporter;
 let teacherRulesService: TeacherRulesService;
 let feishuReplayWatcher: FeishuReplayWatcher;
+let publisherService: PublisherService;
+let autoProductionService: AutoProductionService;
+let jianyingReviewService: JianyingReviewService;
+let localMediaServer: LocalMediaServer;
+let shareStorage: ShareStorageService;
 
 function mediaUrlToPath(url: string): string {
-  // The renderer adds a revision query to force Chromium to request a newly
-  // rendered preview even though previews intentionally reuse the same path.
-  // Windows file names cannot contain '?' or '#', so remove URL metadata
-  // before resolving the local path.
+  // Support query-based `local-media://file?path=<encodedPath>` (Review Studio)
+  // as well as legacy `local-media://<path>?rev=...`.
+  try {
+    const parsed = new URL(url);
+    const queryPath = parsed.searchParams.get("path");
+    if (queryPath) return queryPath;
+  } catch {
+    // Fall through to legacy path parsing.
+  }
   const resourceUrl = url.replace(/[?#].*$/u, "");
   let raw = decodeURI(resourceUrl.replace(/^local-media:\/\//, ""));
   raw = raw.replace(/^([A-Za-z])\//, "$1:/");
@@ -463,8 +490,8 @@ function registerIpc(): void {
   ipcMain.handle("text:learning-summary", () => textWorkbench.learningSummary());
   ipcMain.handle("text:export-destinations", () => textFeishuExporter.destinations());
   ipcMain.handle("text:start", (_event, inputs: TextJobInput[]) => textWorkbench.start(inputs));
-  ipcMain.handle("text:retry", (_event, jobId: string) => textWorkbench.retry(jobId));
-  ipcMain.handle("text:reslice", (_event, jobId: string, ranges: TextAnalysisRange[]) => textWorkbench.reslice(jobId, ranges));
+  ipcMain.handle("text:retry", (_event, jobId: string, maxCandidates?: number) => textWorkbench.retry(jobId, undefined, maxCandidates));
+  ipcMain.handle("text:reslice", (_event, jobId: string, ranges: TextAnalysisRange[], maxCandidates?: number) => textWorkbench.reslice(jobId, ranges, maxCandidates));
   ipcMain.handle("text:dismiss", (_event, jobId: string) => textWorkbench.dismiss(jobId));
   ipcMain.handle("text:delete", async (_event, jobId: string) => {
     const job = textWorkbench.list().find(item => item.id === jobId);
@@ -1195,6 +1222,154 @@ function registerIpc(): void {
   ipcMain.handle("feishu-watch:import-latest", (_event, id: string) =>
     feishuReplayWatcher.importLatestFromSource(id),
   );
+  ipcMain.handle("publisher:state", () => publisherService.getState());
+  ipcMain.handle("publisher:sync", () => publisherService.syncScheduleFromFeishu());
+  ipcMain.handle("publisher:set-root", (_event, folderPath: string) =>
+    publisherService.setShareRoot(folderPath),
+  );
+  ipcMain.handle("share:status", () => shareStorage.getStatus());
+  ipcMain.handle("share:reconnect", (_event, remoteUrlOverride?: string) =>
+    shareStorage.reconnect(remoteUrlOverride),
+  );
+  ipcMain.handle("share:detect-remote", (_event, localPath: string) =>
+    shareStorage.detectRemoteUrl(localPath),
+  );
+  ipcMain.handle(
+    "publisher:ensure-account",
+    (_event, input: { teacherName: string; platform: PublisherPlatform; label?: string }) =>
+      publisherService.ensureAccount(input),
+  );
+  ipcMain.handle("publisher:open-browser", (_event, accountId: string) =>
+    publisherService.openAccountBrowser(accountId),
+  );
+  ipcMain.handle("publisher:confirm-binding", (_event, accountId: string) =>
+    publisherService.confirmAccountBinding(accountId),
+  );
+  ipcMain.handle("publisher:inspect-account", (_event, accountId: string) =>
+    publisherService.inspectAccount(accountId),
+  );
+  ipcMain.handle("publisher:close-browser", (_event, accountId: string) =>
+    publisherService.closeAccountBrowser(accountId),
+  );
+  ipcMain.handle("publisher:unbind-account", (_event, accountId: string) =>
+    publisherService.unbindAccount(accountId),
+  );
+  ipcMain.handle("publisher:start", (_event, input: StartPublishRequest) =>
+    publisherService.startPublish(input),
+  );
+  ipcMain.handle("publisher:cancel", (_event, runId: string) =>
+    publisherService.cancelRun(runId),
+  );
+  ipcMain.handle("publisher:inspect-run", (_event, runId: string) =>
+    publisherService.inspectRunResult(runId),
+  );
+  ipcMain.handle("publisher:open-work", (_event, runId: string) =>
+    publisherService.openWorkUrl(runId),
+  );
+  ipcMain.handle(
+    "publisher:download-local",
+    (
+      _event,
+      input: {
+        contentCode?: string;
+        title: string;
+        videoPath?: string;
+        landscapeCoverPath?: string;
+        portraitCoverPath?: string;
+      },
+    ) => publisherService.downloadClipToLocal(input),
+  );
+  ipcMain.handle(
+    "publisher:generate-copy",
+    (_event, input: { teacher: string; title: string; transcript?: string }) =>
+      publisherService.generateCopyWithAi(input),
+  );
+  ipcMain.handle(
+    "publisher:save-common-tags",
+    (_event, input: { teacher: string; tags: string[] }) =>
+      publisherService.saveTeacherCommonTags(input.teacher, input.tags),
+  );
+  ipcMain.handle("publisher:reserve-slots", (_event, input: ReserveSlotsRequest) =>
+    publisherService.reserveScheduleSlots(input),
+  );
+  ipcMain.handle("publisher:due-action", (_event, input: DueSlotActionRequest) =>
+    publisherService.handleDueMissingSlot(input),
+  );
+  ipcMain.handle("auto-produce:run", (event, input: AutoProductionRequest) =>
+    autoProductionService.produceClip(input, (progress) => {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send("auto-produce:progress", progress);
+      }
+    }),
+  );
+  ipcMain.handle("auto-produce:cancel", () => ({
+    canceled: autoProductionService.cancelActiveProduction(),
+  }));
+  ipcMain.handle("auto-produce:enqueue", (_event, input: AutoProductionRequest) =>
+    autoProductionService.enqueueProduction(input),
+  );
+  ipcMain.handle("auto-produce:list-tasks", () =>
+    autoProductionService.listTasks(),
+  );
+  ipcMain.handle("auto-produce:cancel-task", (_event, taskId: string) => ({
+    canceled: autoProductionService.cancelTask(taskId),
+  }));
+  ipcMain.handle("auto-produce:clear-finished", () =>
+    autoProductionService.clearFinishedTasks(),
+  );
+  ipcMain.handle("review:list-clips", () => jianyingReviewService.listReviewableClips());
+  ipcMain.handle("review:get-context", (_event, candidateId: string) =>
+    jianyingReviewService.getReviewContext(candidateId),
+  );
+  ipcMain.handle("review:save-draft", (_event, patch: JianyingReviewPatchV1) =>
+    jianyingReviewService.saveReviewDraft(patch),
+  );
+  ipcMain.handle("review:jianying-status", () => jianyingReviewService.getJianyingStatus());
+  ipcMain.handle(
+    "review:submit-jianying",
+    (
+      _event,
+      input: {
+        patch: JianyingReviewPatchV1;
+        request_id: string;
+        export_after_edit?: false;
+        attachment_paths?: string[];
+      },
+    ) => jianyingReviewService.submitReviewToJianying(input),
+  );
+  ipcMain.handle("review:poll-task", (_event, input: PollJianyingTaskInput) =>
+    jianyingReviewService.pollJianyingTask(input),
+  );
+  ipcMain.handle("review:open-jianying", (_event, projectId: string) =>
+    jianyingReviewService.openInJianying(projectId),
+  );
+  ipcMain.handle("review:list-beauty-profiles", () =>
+    jianyingReviewService.listTeacherBeautyProfiles(),
+  );
+  ipcMain.handle("review:save-beauty-profile", (_event, profile: TeacherBeautyProfile) =>
+    jianyingReviewService.saveTeacherBeautyProfile(profile),
+  );
+  ipcMain.handle("review:sync-patch", (_event, patch: JianyingReviewPatchV1) =>
+    jianyingReviewService.syncPatchToEditMachine(patch),
+  );
+  ipcMain.handle(
+    "review:rerender-clip",
+    (_event, input: import("../shared/jianying-review").RerenderReviewClipInput) =>
+      jianyingReviewService.rerenderReviewClip(input),
+  );
+  ipcMain.handle(
+    "review:rerender-covers",
+    (_event, input: import("../shared/jianying-review").RerenderReviewCoversInput) =>
+      jianyingReviewService.rerenderReviewCovers(input),
+  );
+  ipcMain.handle("shell:reveal-file", (_event, filePath: string) => {
+    const clean = String(filePath || "").trim();
+    if (clean && fsSync.existsSync(clean)) {
+      shell.showItemInFolder(clean);
+      return { ok: true };
+    }
+    return { ok: false };
+  });
   ipcMain.handle("updates:install", async (_event, request: UpdateInstallRequest) => {
     let installerPath = request?.installerPath?.trim() || "";
     if (request?.githubAssetId !== undefined) {
@@ -1392,9 +1567,10 @@ app.whenReady().then(async () => {
   model = new DeepSeekModelAdapter(modelConfig, { request: (input, init) => net.fetch(input instanceof URL ? input.href : input, init) });
   teacherRulesService = new TeacherRulesService(database, model, feishu);
   teacherRulesService.seedDefaultsOnce();
+  const tingwuAdapter = new TingwuSourceAdapter(sourceCookies, sourceRequest);
   textWorkbench = new TextWorkbench(
     database,
-    new TextSources(new TingwuSourceAdapter(sourceCookies, sourceRequest), feishu, sourceCookies, sourceRequest),
+    new TextSources(tingwuAdapter, feishu, sourceCookies, sourceRequest),
     new DeepSeekModelAdapter(modelConfig, { request: (input, init) => net.fetch(input instanceof URL ? input.href : input, init) }),
     (settledJob) => {
       const payload = buildTextJobNotification(settledJob);
@@ -1426,11 +1602,87 @@ app.whenReady().then(async () => {
   );
   feishuReplayWatcher = new FeishuReplayWatcher(database, feishu, textWorkbench);
   feishuReplayWatcher.start();
+  const resolveActiveBitableConfig = (): ResolvedBitableConfig => {
+    const stored = database.getSetting<{
+      schedule?: import("../shared/types").FeishuBitableTargetSpec;
+      performance?: import("../shared/types").FeishuBitableTargetSpec;
+    }>(FEISHU_BITABLE_TARGETS_SETTING_KEY, {});
+    const schedule = stored.schedule?.appToken && stored.schedule?.tableId
+      ? stored.schedule
+      : {
+          appToken: DEFAULT_FEISHU_BITABLE_CONFIG.appToken,
+          tableId: DEFAULT_FEISHU_BITABLE_CONFIG.scheduleTableId,
+          tableName: DEFAULT_FEISHU_BITABLE_CONFIG.scheduleTableName,
+        };
+    const perf = stored.performance?.appToken && stored.performance?.tableId
+      ? stored.performance
+      : {
+          appToken: DEFAULT_FEISHU_BITABLE_CONFIG.appToken,
+          tableId: DEFAULT_FEISHU_BITABLE_CONFIG.performanceTableId,
+          tableName: DEFAULT_FEISHU_BITABLE_CONFIG.performanceTableName,
+        };
+    return {
+      scheduleAppToken: schedule.appToken,
+      scheduleTableId: schedule.tableId,
+      scheduleTableName: schedule.tableName ?? DEFAULT_FEISHU_BITABLE_CONFIG.scheduleTableName,
+      performanceAppToken: perf.appToken,
+      performanceTableId: perf.tableId,
+      performanceTableName: perf.tableName ?? DEFAULT_FEISHU_BITABLE_CONFIG.performanceTableName,
+      transcriptFieldName: DEFAULT_FEISHU_BITABLE_CONFIG.transcriptFieldName,
+      performanceEnabled: stored.performance?.enabled !== false,
+    };
+  };
+  shareStorage = new ShareStorageService(settings);
+  publisherService = new PublisherService(app.getPath("userData"), settings, feishu, {
+    onNotify: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("publisher:update");
+      }
+    },
+    getMainWindow: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+    getBitableConfig: resolveActiveBitableConfig,
+    shareStorage,
+  });
+  autoProductionService = new AutoProductionService(
+    settings,
+    feishu,
+    textWorkbench,
+    resolveActiveBitableConfig,
+    tingwuAdapter,
+    shareStorage,
+    {
+      getTeacherBeautyProfile: (teacherName) =>
+        jianyingReviewService?.getTeacherBeautyProfile(teacherName) ?? null,
+      onTasksChange: (tasks) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send("auto-produce:tasks-update", tasks);
+        }
+      },
+      onNotifyComplete: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send("publisher:update");
+        }
+      },
+    },
+  );
+  localMediaServer = new LocalMediaServer();
+  jianyingReviewService = new JianyingReviewService(
+    database,
+    settings,
+    publisherService,
+    shareStorage,
+    localMediaServer,
+  );
   powerMonitor.on("suspend", () => {
     feishuReplayWatcher?.suspend();
   });
   powerMonitor.on("resume", () => {
     feishuReplayWatcher?.resume(20_000);
+    setTimeout(() => {
+      void shareStorage
+        ?.ensureConnected({ allowReconnect: true, force: true })
+        .catch(() => undefined);
+    }, 4_500);
   });
   processor = new TaskProcessor(database, media, model, sources);
   exporter = new ExportService(database, media, model, settings);
@@ -1458,6 +1710,8 @@ app.whenReady().then(async () => {
 
 app.on("window-all-closed", () => {
   feishuReplayWatcher?.stop();
+  void publisherService?.shutdown();
+  void localMediaServer?.close();
   database?.close();
   if (process.platform !== "darwin") app.quit();
 });

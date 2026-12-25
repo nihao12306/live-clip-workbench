@@ -454,19 +454,22 @@ export class TextWorkbench {
     this.subtitleFiles.delete(jobId);
   }
 
-  retry(jobId: string, subtitleFile?: string) {
+  retry(jobId: string, subtitleFile?: string, maxCandidates?: number) {
     const job = this.find(jobId);
     if (job.status === 'running') throw new Error('请先等待这场直播处理完成');
+    const resolvedMax = maxCandidates !== undefined
+      ? normalizeTextMaxCandidates(maxCandidates)
+      : job.maxCandidates;
     if (job.status === 'ready') {
       const units = !subtitleFile && job.analysisRanges?.length ? this.cachedTranscript(job.id) : undefined;
       const cachedSource = units && { units, savedAt: job.transcriptSavedAt ?? new Date().toISOString() };
       return this.start([{ url: originalTextSource(job), name: job.name, teacher: job.teacher, sessionTopic: job.sessionTopic,
-        maxCandidates: job.maxCandidates,
+        maxCandidates: resolvedMax,
         analysisRanges: job.analysisRanges, focusRanges: job.focusRanges, sourceJobId: job.sourceJobId }], subtitleFile, cachedSource)[0];
     }
     if (this.active.size >= 3) throw new Error('最多同时处理 3 场，请等一场完成后重试');
     if (this.isUrlRunning(job.url)) throw new Error('同一个链接正在处理，请等待完成后重试');
-    return this.launch(job, subtitleFile);
+    return this.launch(maxCandidates !== undefined ? { ...job, maxCandidates: resolvedMax } : job, subtitleFile);
   }
 
   private isUrlRunning(url: string) {
@@ -479,7 +482,7 @@ export class TextWorkbench {
     if (this.isUrlRunning(job.url)) throw new Error('同一个链接正在处理，请等待完成后再重切');
   }
 
-  async reslice(jobId: string, ranges: TextAnalysisRange[]): Promise<TextJob> {
+  async reslice(jobId: string, ranges: TextAnalysisRange[], maxCandidates?: number): Promise<TextJob> {
     this.assertCanReslice(this.find(jobId));
     const analysisRanges = normalizeAnalysisRanges(ranges);
     const units = await this.transcript(jobId);
@@ -488,8 +491,11 @@ export class TextWorkbench {
     if (!units.some(unit => analysisRanges.some(range => overlapsRange(unit, range)))) {
       throw new Error('选定时间范围内没有原话，请调整起止时间');
     }
+    const resolvedMax = maxCandidates !== undefined
+      ? normalizeTextMaxCandidates(maxCandidates)
+      : job.maxCandidates;
     return this.launch({ id: randomUUID(), url: job.url, originalUrl: job.originalUrl, name: job.name, source: job.source,
-      teacher: job.teacher, sessionTopic: job.sessionTopic, maxCandidates: job.maxCandidates, analysisRanges, sourceJobId: job.id,
+      teacher: job.teacher, sessionTopic: job.sessionTopic, maxCandidates: resolvedMax, analysisRanges, sourceJobId: job.id,
       createdAt: new Date().toISOString(), status: 'running', message: '', clips: [] }, undefined,
     { units, savedAt: job.transcriptSavedAt ?? new Date().toISOString() });
   }

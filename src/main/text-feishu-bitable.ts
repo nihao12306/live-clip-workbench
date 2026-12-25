@@ -298,17 +298,110 @@ function extractCanonicalCadence(cadences: string[]): string | undefined {
   return undefined;
 }
 
+const BITABLE_RETRY_DELAYS_MS = [800, 2000, 4000];
+
+function isPermanentBitableError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /20064|99991679|1770032|bitable:app|scope|权限|登录态已失效|尚未连接飞书|HTTP 40[134]/i.test(msg);
+}
+
+function isRetryableBitableError(error: unknown): boolean {
+  if (isPermanentBitableError(error)) return false;
+  const msg = error instanceof Error ? error.message : String(error);
+  return /429|99991400|1254290|frequency|rate.?limit|too many requests|fetch failed|terminated|econnreset|etimedout|timeout|timed out|aborted|HTTP 5\d\d|502|503|504/i.test(msg);
+}
+
+async function withBitableRetry<T>(action: () => Promise<T>): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= BITABLE_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      return await action();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= BITABLE_RETRY_DELAYS_MS.length || !isRetryableBitableError(error)) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, BITABLE_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+  throw lastError;
+}
+
+function createRetryingBitableClient(client: FeishuBitableClient): FeishuBitableClient {
+  return {
+    listBitableFields: (...args) => withBitableRetry(() => client.listBitableFields(...args)),
+    createBitableField: (...args) => withBitableRetry(() => client.createBitableField(...args)),
+    updateBitableField: (...args) => withBitableRetry(() => client.updateBitableField(...args)),
+    listBitableRecords: (...args) => withBitableRetry(() => client.listBitableRecords(...args)),
+    createBitableRecord: (...args) => withBitableRetry(() => client.createBitableRecord(...args)),
+    updateBitableRecord: (...args) => withBitableRetry(() => client.updateBitableRecord(...args)),
+  };
+}
+
+function isSmallAccountLabel(name: string): boolean {
+  return /[（(]\s*小号\s*[)）]|小号$/u.test(name.trim());
+}
+
+function isLargeAccountLabel(name: string): boolean {
+  return /[（(]\s*大号\s*[)）]|大号$/u.test(name.trim());
+}
+
+function teacherCoreName(name: string): string {
+  return name
+    .trim()
+    .normalize('NFC')
+    .replace(/[（(][^()（）]*[)）]/gu, '')
+    .replace(/[\s\p{P}]+/gu, '')
+    .toLowerCase();
+}
+
+/**
+ * Safely match a teacher name to a UNIQUE existing option in the table (e.g. "苗老师" -> "江苏苗老师"),
+ * strictly guarding against small/large account confusion and ambiguous multi-matches (e.g. "周老师").
+ */
+export function findUniqueSimilarTeacherName(
+  teacher: string,
+  candidates: string[],
+): string | undefined {
+  const targetCore = teacherCoreName(teacher);
+  if (targetCore.length < 2) return undefined;
+  const targetSmall = isSmallAccountLabel(teacher);
+  const targetLarge = isLargeAccountLabel(teacher);
+  const targetNorm = teacher.trim().normalize('NFC').replace(/\s+/g, '').toLowerCase();
+
+  const uniqueCandidates = [...new Set(candidates.map(item => item.trim()).filter(Boolean))];
+  const matched = uniqueCandidates.filter(candidate => {
+    const candidateNorm = candidate.normalize('NFC').replace(/\s+/g, '').toLowerCase();
+    if (candidateNorm === targetNorm) return false;
+    const candidateCore = teacherCoreName(candidate);
+    if (candidateCore.length < 2) return false;
+    // Include same-core variants like "周老师（小号）" so they count as ambiguity conflicts!
+    if (candidateCore === targetCore) return true;
+    return (candidateCore.endsWith(targetCore) || candidateCore.startsWith(targetCore))
+      || (targetCore.endsWith(candidateCore) || targetCore.startsWith(candidateCore));
+  });
+
+  // Never guess when multiple candidates share the same affix or core (e.g. 文科周老师 + 周老师（小号）).
+  if (matched.length !== 1) return undefined;
+  const only = matched[0];
+  if (targetSmall !== isSmallAccountLabel(only)) return undefined;
+  if (targetLarge !== isLargeAccountLabel(only)) return undefined;
+  return only;
+}
+
 /**
  * Compute the next publish timestamp (18:00 Asia/Shanghai) for a teacher based on
  * their existing non-paused rows in the schedule table.
- * Option B: returns undefined if the teacher has no configured cadence.
+ * When `options.fallbackDaily` is true and no cadence is found, falls back to +1 day 18:00
+ * so the clip still appears on the teacher's personal calendar.
  */
 export function computeNextPublishSlot(
   existingRows: Array<{ fields: Record<string, unknown> }>,
   teacher: string,
   accounts: TeacherAccountIdentity[] = [],
   nowMs = Date.now(),
-): { publishMs: number; cadence: string; formattedDate: string } | undefined {
+  options?: { fallbackDaily?: boolean },
+): { publishMs: number; cadence: string; formattedDate: string; usedFallback?: boolean } | undefined {
   const targetKey = canonicalTeacherKey(teacher, accounts);
   if (!targetKey) return undefined;
 
@@ -323,7 +416,7 @@ export function computeNextPublishSlot(
     .map(row => readPlainText(row.fields['更新节奏']))
     .filter(Boolean);
   const cadence = extractCanonicalCadence(cadences);
-  if (!cadence) return undefined;
+  if (!cadence && !options?.fallbackDaily) return undefined;
 
   const latestExistingMs = teacherRows
     .map(row => readTimestampMs(row.fields['计划发布时间']))
@@ -335,31 +428,37 @@ export function computeNextPublishSlot(
     ? Math.max(todayDay, shanghaiDayIndex(latestExistingMs))
     : todayDay;
 
-  const weekdays = parseExplicitWeekdays(cadence);
   let targetDay: number;
-  if (weekdays.length > 0) {
+  if (!cadence) {
+    // Default fallback: next day at 18:00 so clips without cadence still appear on personal calendars.
     targetDay = anchorDay + 1;
-    while (!weekdays.includes(shanghaiWeekday(targetDay))) {
-      targetDay += 1;
-    }
-  } else if (/(?:三天|3天)一?更/u.test(cadence)) {
-    targetDay = anchorDay + 3;
-  } else if (/(?:两天|2天|隔日|隔天)一?更?/u.test(cadence)) {
-    targetDay = anchorDay + 2;
-  } else if (/(?:周更|每周)\s*(\d+)/u.test(cadence)) {
-    const count = Number(/(?:周更|每周)\s*(\d+)/u.exec(cadence)?.[1] ?? 1);
-    const step = Math.max(1, Math.floor(7 / Math.max(1, count)));
-    targetDay = anchorDay + step;
   } else {
-    // 日更 / 每天
-    targetDay = anchorDay + 1;
+    const weekdays = parseExplicitWeekdays(cadence);
+    if (weekdays.length > 0) {
+      targetDay = anchorDay + 1;
+      while (!weekdays.includes(shanghaiWeekday(targetDay))) {
+        targetDay += 1;
+      }
+    } else if (/(?:三天|3天)一?更/u.test(cadence)) {
+      targetDay = anchorDay + 3;
+    } else if (/(?:两天|2天|隔日|隔天)一?更?/u.test(cadence)) {
+      targetDay = anchorDay + 2;
+    } else if (/(?:周更|每周)\s*(\d+)/u.test(cadence)) {
+      const count = Number(/(?:周更|每周)\s*(\d+)/u.exec(cadence)?.[1] ?? 1);
+      const step = Math.max(1, Math.floor(7 / Math.max(1, count)));
+      targetDay = anchorDay + step;
+    } else {
+      // 日更 / 每天
+      targetDay = anchorDay + 1;
+    }
   }
 
   const publishMs = shanghaiDateAt1800Ms(targetDay);
   return {
     publishMs,
-    cadence,
+    cadence: cadence ?? '',
     formattedDate: formatShanghaiDate(publishMs),
+    usedFallback: !cadence,
   };
 }
 
@@ -374,13 +473,22 @@ async function ensureTeacherOption(
   fields: Awaited<ReturnType<FeishuBitableClient['listBitableFields']>>,
   teacher: string,
   accounts: TeacherAccountIdentity[] = [],
-): Promise<string> {
+  existingRecordTeachers: string[] = [],
+): Promise<{ name: string; autoAlignedFrom?: string }> {
   const teacherField = fields.find(f => f.field_name === '出镜老师');
-  if (!teacherField) return teacher;
+  if (!teacherField) return { name: teacher };
   const options = teacherField.property?.options ?? [];
   const key = canonicalTeacherKey(teacher, accounts);
   const existing = options.find(opt => canonicalTeacherKey(opt.name, accounts) === key);
-  if (existing) return existing.name;
+  if (existing) return { name: existing.name };
+
+  // Safe unique similar-name adsorption (e.g. "苗老师" -> "江苏苗老师"), never guesses across ambiguous or 小号/大号 names.
+  const optionNames = options.map(opt => opt.name);
+  const similarFromOptions = findUniqueSimilarTeacherName(teacher, [...optionNames, ...existingRecordTeachers]);
+  if (similarFromOptions) {
+    return { name: similarFromOptions, autoAlignedFrom: teacher !== similarFromOptions ? teacher : undefined };
+  }
+
   // 若为新加入的老师，自动追加到「出镜老师」单选下拉项中，无需新建表
   if (teacherField.type === 3 && teacherField.field_id) {
     await client.updateBitableField(appToken, tableId, teacherField.field_id, {
@@ -392,7 +500,7 @@ async function ensureTeacherOption(
       },
     });
   }
-  return teacher;
+  return { name: teacher };
 }
 
 /**
@@ -408,7 +516,7 @@ async function ensureTeacherOption(
  *      · 已有匹配行：仅刷新最后一列「文字稿」，绝不重复建行，也不动播放/涨粉/平台数据。
  */
 export async function syncExportToFeishuBitables(
-  client: FeishuBitableClient,
+  rawClient: FeishuBitableClient,
   input: {
     clip: TextClip;
     teacher: string;
@@ -417,6 +525,7 @@ export async function syncExportToFeishuBitables(
     config?: Partial<ResolvedBitableConfig> & { appToken?: string };
   },
 ): Promise<BitableSyncResult> {
+  const client = createRetryingBitableClient(rawClient);
   const baseApp = input.config?.appToken ?? DEFAULT_FEISHU_BITABLE_CONFIG.appToken;
   const cfg: ResolvedBitableConfig = {
     scheduleAppToken: input.config?.scheduleAppToken ?? baseApp,
@@ -439,6 +548,8 @@ export async function syncExportToFeishuBitables(
   let transcriptBackfilled = 0;
   let scheduleRecordId: string | undefined;
   let scheduledDateLabel: string | undefined;
+  let scheduledUsedFallback = false;
+  let alignedTeacherNote: string | undefined;
   let perfPrecreated = false;
   const createdFieldsNotes: string[] = [];
   const mismatchedFieldsNotes: string[] = [];
@@ -461,32 +572,57 @@ export async function syncExportToFeishuBitables(
     if (ensured.created.length) createdFieldsNotes.push(`自动补齐排期列：${ensured.created.join('、')}`);
     if (ensured.mismatched.length) mismatchedFieldsNotes.push(`排期表列类型不匹配已跳过：${ensured.mismatched.join('、')}`);
 
-    const resolvedTeacher = await ensureTeacherOption(
+    const existing = await client.listBitableRecords(cfg.scheduleAppToken, cfg.scheduleTableId);
+    const existingTeacherNames = existing.map(row => readPlainText(row.fields['出镜老师'])).filter(Boolean);
+    const resolvedTeacherResult = await ensureTeacherOption(
       client,
       cfg.scheduleAppToken,
       cfg.scheduleTableId,
       scheduleFields,
       teacher,
       accounts,
+      existingTeacherNames,
     );
+    const resolvedTeacher = resolvedTeacherResult.name;
+    if (resolvedTeacherResult.autoAlignedFrom) {
+      alignedTeacherNote = `已自动对齐至「${resolvedTeacher}」`;
+    }
     await ensureSingleSelectValue(client, cfg.scheduleAppToken, cfg.scheduleTableId, scheduleFields, '内容类型', '切片');
     await ensureSingleSelectValue(client, cfg.scheduleAppToken, cfg.scheduleTableId, scheduleFields, '排期占用状态', '待安排');
 
-    const existing = await client.listBitableRecords(cfg.scheduleAppToken, cfg.scheduleTableId);
     const currentTeacherKey = canonicalTeacherKey(resolvedTeacher, accounts);
     const currentTitleKey = normalizeMatchKey(input.clip.title);
+    const isPlaceholderRow = (row: { fields: Record<string, unknown> }): boolean => {
+      const uid = readPlainText(row.fields['clip_uid']);
+      if (uid) return false;
+      const rowTitle = readPlainText(row.fields['视频标题']);
+      const rowStatus = readPlainText(row.fields['排期占用状态']);
+      return rowStatus === '已占坑' || /^【占坑】|^切片[一二三四五六七八九十\d]+$/.test(rowTitle);
+    };
+    const placeholderMatch = existing
+      .filter(row =>
+        currentTeacherKey
+        && canonicalTeacherKey(readPlainText(row.fields['出镜老师']), accounts) === currentTeacherKey
+        && isPlaceholderRow(row),
+      )
+      .sort((a, b) => (readTimestampMs(a.fields['计划发布时间']) ?? Number.MAX_SAFE_INTEGER)
+        - (readTimestampMs(b.fields['计划发布时间']) ?? Number.MAX_SAFE_INTEGER))[0];
     const matched = existing.find(row => readPlainText(row.fields['clip_uid']) === clipUid)
       ?? existing.find(row =>
         currentTeacherKey
         && currentTitleKey
         && canonicalTeacherKey(readPlainText(row.fields['出镜老师']), accounts) === currentTeacherKey
         && normalizeMatchKey(readPlainText(row.fields['视频标题'])) === currentTitleKey,
-      );
+      )
+      ?? placeholderMatch;
     const matchedHasDate = Boolean(matched && readTimestampMs(matched.fields['计划发布时间']) !== undefined);
     const nextSlot = !matchedHasDate
-      ? computeNextPublishSlot(existing, resolvedTeacher, accounts)
+      ? computeNextPublishSlot(existing, resolvedTeacher, accounts, Date.now(), { fallbackDaily: true })
       : undefined;
-    if (nextSlot) scheduledDateLabel = nextSlot.formattedDate;
+    if (nextSlot) {
+      scheduledDateLabel = nextSlot.formattedDate;
+      scheduledUsedFallback = Boolean(nextSlot.usedFallback);
+    }
     const rawCommonFields: Record<string, unknown> = {
       出镜老师: resolvedTeacher,
       内容类型: '切片',
@@ -499,7 +635,9 @@ export async function syncExportToFeishuBitables(
       ...(nextSlot
         ? {
             计划发布时间: nextSlot.publishMs,
-            ...(matched && readPlainText(matched.fields['更新节奏']) ? {} : { 更新节奏: nextSlot.cadence }),
+            ...(nextSlot.cadence && !(matched && readPlainText(matched.fields['更新节奏']))
+              ? { 更新节奏: nextSlot.cadence }
+              : {}),
           }
         : {}),
       ...(isActiveConfirmedFinal && input.clip.confirmedFinal
@@ -515,7 +653,12 @@ export async function syncExportToFeishuBitables(
     const mismatchedSet = new Set(ensured.mismatched);
 
     if (matched) {
-      const safeUpdate = buildSafeWritePayload(rawCommonFields, scheduleFields, mismatchedSet);
+      const filledFromPlaceholder = Boolean(placeholderMatch && matched.record_id === placeholderMatch.record_id);
+      const safeUpdate = buildSafeWritePayload(
+        filledFromPlaceholder ? { ...rawCommonFields, 排期占用状态: '待安排' } : rawCommonFields,
+        scheduleFields,
+        mismatchedSet,
+      );
       await client.updateBitableRecord(cfg.scheduleAppToken, cfg.scheduleTableId, matched.record_id, safeUpdate);
       scheduleRecordId = matched.record_id;
     } else {
@@ -555,16 +698,19 @@ export async function syncExportToFeishuBitables(
         if (ensuredPerf.created.length) createdFieldsNotes.push(`自动补齐表现列：${ensuredPerf.created.join('、')}`);
         if (ensuredPerf.mismatched.length) mismatchedFieldsNotes.push(`表现表列类型不匹配已跳过：${ensuredPerf.mismatched.join('、')}`);
 
-        const resolvedPerfTeacher = await ensureTeacherOption(
+        const perfRecords = await client.listBitableRecords(cfg.performanceAppToken, cfg.performanceTableId);
+        const perfTeacherNames = perfRecords.map(row => readPlainText(row.fields['出镜老师'])).filter(Boolean);
+        const resolvedPerfTeacherResult = await ensureTeacherOption(
           client,
           cfg.performanceAppToken,
           cfg.performanceTableId,
           perfFields,
           teacher,
           accounts,
+          perfTeacherNames,
         );
-
-        const perfRecords = await client.listBitableRecords(cfg.performanceAppToken, cfg.performanceTableId);
+        const resolvedPerfTeacher = resolvedPerfTeacherResult.name;
+        const perfTeacherKey = canonicalTeacherKey(resolvedPerfTeacher, accounts);
         const byClipUid: Array<{ recordId: string; existingTranscript: string; hasClipUid: boolean }> = [];
         const byTeacherTitle: Array<{ recordId: string; existingTranscript: string; hasClipUid: boolean }> = [];
         for (const row of perfRecords) {
@@ -581,7 +727,7 @@ export async function syncExportToFeishuBitables(
           const rowTeacher = canonicalTeacherKey(readPlainText(row.fields['出镜老师']), accounts);
           const rowTitle = normalizeMatchKey(readPlainText(row.fields['视频标题']));
           if (!rowTeacher || !rowTitle) continue;
-          if (rowTeacher === currentTeacherKey && rowTitle === currentTitleKey) {
+          if ((rowTeacher === perfTeacherKey || rowTeacher === currentTeacherKey) && rowTitle === currentTitleKey) {
             byTeacherTitle.push(item);
           }
         }
@@ -632,7 +778,9 @@ export async function syncExportToFeishuBitables(
   }
 
   if (scheduleSynced) {
-    const dateNote = scheduledDateLabel ? ` · 计划发布 ${scheduledDateLabel}` : '';
+    const dateNote = scheduledDateLabel
+      ? ` · 计划发布 ${scheduledDateLabel}${scheduledUsedFallback ? '（默认顺延）' : ''}`
+      : '';
     const perfNote = !cfg.performanceEnabled
       ? ''
       : perfPrecreated
@@ -640,7 +788,7 @@ export async function syncExportToFeishuBitables(
         : transcriptBackfilled > 0
           ? `，并更新了「${cfg.performanceTableName}」${transcriptBackfilled} 条文字稿`
           : '';
-    const extraNotes = [...createdFieldsNotes, ...mismatchedFieldsNotes];
+    const extraNotes = [...(alignedTeacherNote ? [alignedTeacherNote] : []), ...createdFieldsNotes, ...mismatchedFieldsNotes];
     const extraSuffix = extraNotes.length ? `（${extraNotes.join('；')}）` : '';
     return {
       scheduleSynced: true,

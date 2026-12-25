@@ -78,35 +78,101 @@ export function formattedCut(job: TextJob, clip: TextClip, number: number): Feis
   const rawSource = originalTextSource(job);
   const safeSource = sanitizeFeishuLinkUrl(rawSource);
   const unitMap = new Map(clip.units.map(unit => [unit.id, unit]));
-  const movedAfter = new Map<string, typeof clip.body>();
-  let anchor = '';
-  for (const [bodyIndex, pick] of clip.body.entries()) {
-    if (moved.has(bodyIndex)) movedAfter.set(anchor, [...(movedAfter.get(anchor) ?? []), pick]);
-    else anchor = pick.id;
+  const pickToRuns = (pick: (typeof clip.body)[number]) => pick.ranges
+    .map(([start, end]) => unitMap.get(pick.id)?.text.slice(start, end) ?? '')
+    .filter(Boolean)
+    .map(text => run(text, { background_color: 3 }));
+
+  const inPlaceEntries = clip.body
+    .map((pick, bodyIndex) => ({ pick, bodyIndex }))
+    .filter(({ bodyIndex }) => !moved.has(bodyIndex));
+  const nextInPlaceByBodyIndex = new Map<number, (typeof clip.body)[number]>();
+  for (let i = 0; i < inPlaceEntries.length - 1; i++) {
+    nextInPlaceByBodyIndex.set(inPlaceEntries[i].bodyIndex, inPlaceEntries[i + 1].pick);
   }
-  const insertions = (id: string) => (movedAfter.get(id) ?? []).flatMap(pick => {
-    const parts = pick.ranges
-      .map(([start, end]) => unitMap.get(pick.id)!.text.slice(start, end))
-      .filter(Boolean)
-      .map(text => run(text, { background_color: 3 }));
-    return parts.length ? [run('\n'), ...parts] : [];
-  });
+
+  const leadingMoved: typeof clip.body = [];
+  const movedAfterUnitEnd = new Map<string, typeof clip.body>();
+  const movedInsideUnit = new Map<string, Map<number, typeof clip.body>>();
+  let anchor: { bodyIndex: number; id: string; endOffset: number; splitInside: boolean } | null = null;
+
+  for (const [bodyIndex, pick] of clip.body.entries()) {
+    if (moved.has(bodyIndex)) {
+      if (!anchor) {
+        leadingMoved.push(pick);
+      } else if (anchor.splitInside) {
+        const unitSplits = movedInsideUnit.get(anchor.id) ?? new Map<number, typeof clip.body>();
+        unitSplits.set(anchor.endOffset, [...(unitSplits.get(anchor.endOffset) ?? []), pick]);
+        movedInsideUnit.set(anchor.id, unitSplits);
+      } else {
+        movedAfterUnitEnd.set(anchor.id, [...(movedAfterUnitEnd.get(anchor.id) ?? []), pick]);
+      }
+      continue;
+    }
+    const endOffset = pick.ranges.reduce((max, [, end]) => Math.max(max, end), 0);
+    const nextInPlace = nextInPlaceByBodyIndex.get(bodyIndex);
+    const nextStart = nextInPlace?.ranges[0]?.[0] ?? -1;
+    const splitInside = Boolean(nextInPlace && nextInPlace.id === pick.id && nextStart >= endOffset);
+    anchor = { bodyIndex, id: pick.id, endOffset, splitInside };
+  }
+
+  const buildInsertionRuns = (picks: typeof clip.body, position: 'leading' | 'inline' | 'trailing') => {
+    const groups = picks.map(pickToRuns).filter(group => group.length > 0);
+    if (!groups.length) return [];
+    const joined = groups.flatMap((group, idx) => (idx === 0 ? group : [run('\n'), ...group]));
+    if (position === 'leading') return [...joined, run('\n')];
+    if (position === 'inline') return [run('\n'), ...joined, run('\n')];
+    return [run('\n'), ...joined];
+  };
+
   const visibleUnits = clip.units.slice(activeRange.firstIndex, activeRange.lastIndex + 1);
   const body = visibleUnits.map((unit, index): FeishuTextBlock => {
-    const original = originalMarks(unit, clip, moved)
-      .filter(mark => mark.text.length > 0)
-      .map(mark => {
-        const style: FeishuTextStyle = {};
-        if (mark.className.includes('text-green')) style.background_color = 4;
-        if (mark.className.includes('text-purple')) style.background_color = 6;
-        if (mark.className.includes('text-yellow')) style.background_color = 3;
-        if (mark.className.includes('text-underline')) {
-          if (mark.className.includes('text-yellow')) style.strikethrough = true;
-          else style.underline = true;
+    const unitSplits = movedInsideUnit.get(unit.id);
+    const splitOffsets = unitSplits ? [...unitSplits.keys()].sort((a, b) => a - b) : [];
+    const rawMarks = originalMarks(unit, clip, moved);
+    const original: ReturnType<typeof run>[] = [];
+    let cursor = 0;
+    let splitIdx = 0;
+
+    const pushMarkSlice = (text: string, style?: FeishuTextStyle) => {
+      if (text.length > 0) original.push(run(text, style));
+    };
+
+    for (const mark of rawMarks) {
+      if (!mark.text.length) continue;
+      const style: FeishuTextStyle = {};
+      if (mark.className.includes('text-green')) style.background_color = 4;
+      if (mark.className.includes('text-purple')) style.background_color = 6;
+      if (mark.className.includes('text-yellow')) style.background_color = 3;
+      if (mark.className.includes('text-underline')) {
+        if (mark.className.includes('text-yellow')) style.strikethrough = true;
+        else style.underline = true;
+      }
+      const resolvedStyle = Object.keys(style).length ? style : undefined;
+      const markStart = cursor;
+      const markEnd = cursor + mark.text.length;
+      let pieceStart = markStart;
+
+      while (splitIdx < splitOffsets.length && splitOffsets[splitIdx] <= markEnd) {
+        const offset = splitOffsets[splitIdx];
+        if (offset > pieceStart) {
+          pushMarkSlice(mark.text.slice(pieceStart - markStart, offset - markStart), resolvedStyle);
         }
-        return run(mark.text, Object.keys(style).length ? style : undefined);
-      });
-    const blockElements = [...(index === 0 ? insertions('') : []), ...original, ...insertions(unit.id)]
+        const insertedAtOffset = unitSplits?.get(offset) ?? [];
+        const hasRemainingInUnit = offset < unit.text.length;
+        original.push(...buildInsertionRuns(insertedAtOffset, hasRemainingInUnit ? 'inline' : 'trailing'));
+        pieceStart = offset;
+        splitIdx += 1;
+      }
+      if (pieceStart < markEnd) {
+        pushMarkSlice(mark.text.slice(pieceStart - markStart), resolvedStyle);
+      }
+      cursor = markEnd;
+    }
+
+    const leading = index === 0 ? buildInsertionRuns(leadingMoved, 'leading') : [];
+    const trailing = buildInsertionRuns(movedAfterUnitEnd.get(unit.id) ?? [], 'trailing');
+    const blockElements = [...leading, ...original, ...trailing]
       .filter(el => el.text_run.content.length > 0);
     return { block_type: 2, text: { elements: blockElements.length ? blockElements : [run(unit.text || ' ')] } };
   });

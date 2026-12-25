@@ -1,0 +1,449 @@
+[
+  {
+    "name": "mk-progress-stat",
+    "label": "数字进度卡",
+    "compositionId": "hf-card-mk-progress-stat",
+    "duration": 7,
+    "width": 1920,
+    "height": 1080,
+    "layouts": {
+      "16:9": {
+        "file": "mk-progress-stat.html",
+        "width": 1920,
+        "height": 1080
+      },
+      "9:16": {
+        "file": "mk-progress-stat.portrait.html",
+        "width": 1080,
+        "height": 1920
+      }
+    },
+    "source": "https://github.com/heygen-com/hyperframes/tree/main/registry/blocks/mk-progress-stat",
+    "motion": {
+      "description": "数字先入场，数值和进度条一起落稳，再给出说明。",
+      "cameraByDefault": false
+    },
+    "example": {
+      "title": "志愿方案完成率",
+      "subtitle": "本周准备进度",
+      "data": {
+        "value": 78,
+        "max": 100,
+        "unit": "%",
+        "caption": "还有 22% 待确认"
+      },
+      "camera": "auto",
+      "background": "#f2ede3",
+      "foreground": "#212621",
+      "muted": "#536057",
+      "accent": "#a44735",
+      "secondary": "#3e6b63"
+    }
+  },
+  {
+    "name": "mk-specs-list",
+    "label": "要点清单",
+    "compositionId": "hf-card-mk-specs-list",
+    "duration": 8,
+    "width": 1920,
+    "height": 1080,
+    "layouts": {
+      "16:9": {
+        "file": "mk-specs-list.html",
+        "width": 1920,
+        "height": 1080
+      },
+      "9:16": {
+        "file": "mk-specs-list.portrait.html",
+        "width": 1080,
+        "height": 1920
+      }
+    },
+    "source": "https://github.com/heygen-com/hyperframes/tree/main/registry/blocks/mk-specs-list",
+    "motion": {
+      "description": "分隔线依次展开，每行先显示关键词，再补说明。",
+      "cameraByDefault": false
+    },
+    "example": {
+      "title": "填报前核对四项",
+      "subtitle": "志愿填报准备清单",
+      "data": [
+        {
+          "label": "选科要求",
+          "value": "核对院校与专业限制"
+        },
+        {
+          "label": "招生章程",
+          "value": "确认身体条件与单科要求"
+        },
+        {
+          "label": "近年位次",
+          "value": "对照同省同批次数据"
+        },
+        {
+          "label": "志愿梯度",
+          "value": "按冲、稳、保分组"
+        }
+      ],
+      "camera": "auto",
+      "background": "#f2ede3",
+      "foreground": "#212621",
+      "muted": "#536057",
+      "accent": "#a44735",
+      "secondary": "#3e6b63"
+    }
+  },
+  {
+    "name": "mk-line-graph",
+    "label": "双线趋势图",
+    "compositionId": "hf-card-mk-line-graph",
+    "duration": 7,
+    "width": 1920,
+    "height": 1080,
+    "layouts": {
+      "16:9": {
+        "file": "mk-line-graph.html",
+        "width": 1920,
+        "height": 1080
+      },
+      "9:16": {
+        "file": "mk-line-graph.portrait.html",
+        "width": 1080,
+        "height": 1920
+      }
+    },
+    "source": "https://github.com/heygen-com/hyperframes/tree/main/registry/blocks/mk-line-graph",
+    "motion": {
+      "description": "两条折线错时绘出，数值跟着线头出现，镜头轻推。",
+      "cameraByDefault": true
+    },
+    "example": {
+      "title": "两校录取人数走势",
+      "subtitle": "模拟数据 · 单位为人",
+      "data": {
+        "labels": [
+          "2022",
+          "2023",
+          "2024",
+          "2025",
+          "2026"
+        ],
+        "series": [
+          {
+            "name": "甲校",
+            "values": [
+              84,
+              96,
+              111,
+              104,
+              128
+            ]
+          },
+          {
+            "name": "乙校",
+            "values": [
+              65,
+              77,
+              83,
+              96,
+              112
+            ]
+          }
+        ],
+        "unit": "人"
+      },
+      "camera": "auto",
+      "background": "#f2ede3",
+      "foreground": "#212621",
+      "muted": "#536057",
+      "accent": "#a44735",
+      "secondary": "#3e6b63"
+    }
+  },
+  {
+    "name": "data-chart",
+    "label": "柱线组合图",
+    "compositionId": "hf-card-data-chart",
+    "duration": 15,
+    "width": 1920,
+    "height": 1080,
+    "layouts": {
+      "16:9": {
+        "file": "data-chart.html",
+        "width": 1920,
+        "height": 1080
+      },
+      "9:16": {
+        "file": "data-chart.portrait.html",
+        "width": 1080,
+        "height": 1920
+      }
+    },
+    "source": "https://github.com/heygen-com/hyperframes/tree/main/registry/blocks/data-chart",
+    "motion": {
+      "description": "柱形依次升起，比率折线接着出现，镜头跟上第二组数据。",
+      "cameraByDefault": true
+    },
+    "example": {
+      "title": "咨询量与到访率",
+      "subtitle": "模拟数据 · 两组数据使用各自刻度",
+      "data": {
+        "labels": [
+          "一月",
+          "二月",
+          "三月",
+          "四月",
+          "五月",
+          "六月"
+        ],
+        "bars": {
+          "name": "咨询量",
+          "values": [
+            80,
+            106,
+            125,
+            120,
+            154,
+            170
+          ],
+          "unit": "人"
+        },
+        "line": {
+          "name": "到访率",
+          "values": [
+            12,
+            16,
+            17,
+            19,
+            22,
+            25
+          ],
+          "unit": "%",
+          "max": 30
+        }
+      },
+      "camera": "auto",
+      "background": "#f2ede3",
+      "foreground": "#212621",
+      "muted": "#536057",
+      "accent": "#a44735",
+      "secondary": "#3e6b63"
+    }
+  },
+  {
+    "name": "bar-chart-race",
+    "label": "动态排名",
+    "compositionId": "hf-card-bar-chart-race",
+    "duration": 12,
+    "width": 1920,
+    "height": 1080,
+    "layouts": {
+      "16:9": {
+        "file": "bar-chart-race.html",
+        "width": 1920,
+        "height": 1080
+      },
+      "9:16": {
+        "file": "bar-chart-race.portrait.html",
+        "width": 1080,
+        "height": 1920
+      }
+    },
+    "source": "https://github.com/heygen-com/hyperframes/tree/main/registry/blocks/bar-chart-race",
+    "motion": {
+      "description": "年份先入场，排名条带着数值变化，换位时每一项都有独立行。",
+      "cameraByDefault": false
+    },
+    "example": {
+      "title": "三校录取人数排名",
+      "subtitle": "模拟数据 · 同批次比较",
+      "data": {
+        "labels": [
+          "2023",
+          "2024",
+          "2025",
+          "2026"
+        ],
+        "series": [
+          {
+            "name": "甲校",
+            "values": [
+              86,
+              94,
+              123,
+              151
+            ]
+          },
+          {
+            "name": "乙校",
+            "values": [
+              104,
+              113,
+              127,
+              138
+            ]
+          },
+          {
+            "name": "丙校",
+            "values": [
+              69,
+              102,
+              119,
+              144
+            ]
+          }
+        ],
+        "unit": "人"
+      },
+      "camera": "auto",
+      "background": "#f2ede3",
+      "foreground": "#212621",
+      "muted": "#536057",
+      "accent": "#a44735",
+      "secondary": "#3e6b63"
+    }
+  },
+  {
+    "name": "flowchart",
+    "label": "分支流程图",
+    "compositionId": "hf-card-flowchart",
+    "duration": 12,
+    "width": 1920,
+    "height": 1080,
+    "layouts": {
+      "16:9": {
+        "file": "flowchart.html",
+        "width": 1920,
+        "height": 1080
+      },
+      "9:16": {
+        "file": "flowchart.portrait.html",
+        "width": 1080,
+        "height": 1920
+      }
+    },
+    "source": "https://github.com/heygen-com/hyperframes/tree/main/registry/blocks/flowchart",
+    "motion": {
+      "description": "问题先出现，连线带出分支和末端节点，镜头小幅下移。",
+      "cameraByDefault": true
+    },
+    "example": {
+      "title": "志愿筛选怎么走",
+      "subtitle": "按选科与信息完整度逐步筛选",
+      "data": {
+        "root": "是否满足专业选科要求？",
+        "branches": [
+          {
+            "title": "满足要求",
+            "items": [
+              "核对近三年位次",
+              "加入志愿备选"
+            ]
+          },
+          {
+            "title": "尚未确认",
+            "items": [
+              "查阅招生章程",
+              "联系招办核实"
+            ]
+          }
+        ]
+      },
+      "camera": "auto",
+      "background": "#101f31",
+      "foreground": "#fff4de",
+      "muted": "#b9c4cf",
+      "accent": "#f1cc85",
+      "secondary": "#89aeb7"
+    }
+  },
+  {
+    "name": "lt-dark-card",
+    "label": "人物名片",
+    "compositionId": "hf-card-lt-dark-card",
+    "duration": 4.8,
+    "width": 1920,
+    "height": 1080,
+    "layouts": {
+      "16:9": {
+        "file": "lt-dark-card.html",
+        "width": 1920,
+        "height": 1080
+      },
+      "9:16": {
+        "file": "lt-dark-card.portrait.html",
+        "width": 1080,
+        "height": 1920
+      }
+    },
+    "source": "https://github.com/heygen-com/hyperframes/tree/main/registry/blocks/lt-dark-card",
+    "motion": {
+      "description": "色板横向揭开，姓名与职务依次落位。",
+      "cameraByDefault": false
+    },
+    "example": {
+      "title": "林老师",
+      "subtitle": "升学规划讲师",
+      "data": {
+        "organization": "志愿填报公开课"
+      },
+      "camera": "auto",
+      "background": "#1b2532",
+      "foreground": "#fff4de",
+      "muted": "#b9c4cf",
+      "accent": "#f1cc85",
+      "secondary": "#89aeb7"
+    }
+  },
+  {
+    "name": "yt-comment-card",
+    "label": "评论卡",
+    "compositionId": "hf-card-yt-comment-card",
+    "duration": 8,
+    "width": 1920,
+    "height": 1080,
+    "layouts": {
+      "16:9": {
+        "file": "yt-comment-card.html",
+        "width": 1920,
+        "height": 1080
+      },
+      "9:16": {
+        "file": "yt-comment-card.portrait.html",
+        "width": 1080,
+        "height": 1920
+      }
+    },
+    "source": "https://github.com/heygen-com/hyperframes/tree/main/registry/blocks/yt-comment-card",
+    "motion": {
+      "description": "评论从两侧错时进入，头像、正文和点赞数接力出现。",
+      "cameraByDefault": false
+    },
+    "example": {
+      "title": "大家都在问什么",
+      "subtitle": "观众提问",
+      "data": [
+        {
+          "name": "小周同学",
+          "initial": "周",
+          "time": "2 小时前",
+          "text": "同一院校的不同专业，录取位次会差很多吗？",
+          "likes": 28
+        },
+        {
+          "name": "阿林家长",
+          "initial": "林",
+          "time": "昨天",
+          "text": "如何用近三年的数据判断志愿梯度？",
+          "likes": 16
+        }
+      ],
+      "camera": "auto",
+      "background": "#101f31",
+      "foreground": "#fff4de",
+      "muted": "#b9c4cf",
+      "accent": "#f1cc85",
+      "secondary": "#89aeb7"
+    }
+  }
+]

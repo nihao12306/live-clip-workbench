@@ -3,6 +3,7 @@ import path from "node:path";
 import { safeStorage } from "electron";
 import type { AppSettings } from "../shared/types";
 import { DatabaseService, defaultSettings } from "./database";
+import { sanitizeShareRemoteUrlForStorage } from "./share-storage";
 
 export class SettingsService {
   private readonly keyPath: string;
@@ -55,6 +56,9 @@ export class SettingsService {
     const current = this.get();
     const next = { ...current, ...settingsInput };
     next.deepseekModel = next.deepseekModel?.trim() || "deepseek-flash";
+    if (typeof next.clipShareRemoteUrl === "string") {
+      next.clipShareRemoteUrl = sanitizeShareRemoteUrlForStorage(next.clipShareRemoteUrl);
+    }
     delete (next as Partial<AppSettings>).hasApiKey;
     this.database.setSetting("app-settings", next);
     if (apiKey !== undefined) {

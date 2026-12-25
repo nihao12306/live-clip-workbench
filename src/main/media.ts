@@ -577,7 +577,6 @@ export class MediaService {
       [
         "-v",
         "error",
-        "-autorotate", "1",
         "-ss",
         ffmpegNumber(Math.max(0, timestamp)),
         "-i",
@@ -847,7 +846,7 @@ export class MediaService {
         }
         audioFilters.push("aresample=48000");
         await run(this.ffmpeg(), [
-          "-y", "-autorotate", "1", "-ss", ffmpegNumber(source.start), "-t", ffmpegNumber(source.duration), "-i", source.filePath,
+          "-y", "-ss", ffmpegNumber(source.start), "-t", ffmpegNumber(source.duration), "-i", source.filePath,
           "-vf", videoFilters.join(","),
           "-af", audioFilters.join(","),
           "-c:v", "libx264", "-preset", preview ? "ultrafast" : "veryfast", "-crf", preview ? "30" : "20",
@@ -994,7 +993,7 @@ export class MediaService {
       () => first.sourceStart + Math.min(1, (first.sourceEnd - first.sourceStart) / 3),
     );
     await run(this.ffmpeg(), [
-      "-y", "-autorotate", "1", "-ss", ffmpegNumber(coverTimestamp),
+      "-y", "-ss", ffmpegNumber(coverTimestamp),
       "-i", candidate.renderPlan.sourceVideoPath,
       "-frames:v", "1", "-vf", `${base}${drawText}`, "-q:v", "2",
       "-map_metadata", "-1", outputPath
@@ -1004,10 +1003,32 @@ export class MediaService {
 }
 
 export function resolveBundledFfmpeg(): { ffmpeg: string; ffprobe: string } {
-  const configuredFfmpeg = process.env.FFMPEG_PATH?.trim();
-  const configuredFfprobe = process.env.FFPROBE_PATH?.trim();
-  return {
-    ffmpeg: configuredFfmpeg || "ffmpeg",
-    ffprobe: configuredFfprobe || "ffprobe",
-  };
+  const isWin = process.platform === "win32";
+  const ffmpegName = isWin ? "ffmpeg.exe" : "ffmpeg";
+  const ffprobeName = isWin ? "ffprobe.exe" : "ffprobe";
+  const resBase = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || "";
+  const ffmpegCandidates = [
+    process.env.FFMPEG_PATH?.trim(),
+    resBase ? path.join(resBase, "ffmpeg-bin", ffmpegName) : "",
+    path.join(process.cwd(), "vendor", "ffmpeg-bin", ffmpegName),
+    path.join(os.homedir(), ".local", "bin", ffmpegName),
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    ffmpegName,
+  ].filter((x): x is string => Boolean(x));
+  const ffmpeg = ffmpegCandidates.find((c) => c === ffmpegName || fsSync.existsSync(c)) || ffmpegName;
+
+  const siblingProbe = ffmpeg !== ffmpegName ? path.join(path.dirname(ffmpeg), ffprobeName) : "";
+  const ffprobeCandidates = [
+    process.env.FFPROBE_PATH?.trim(),
+    siblingProbe,
+    resBase ? path.join(resBase, "ffmpeg-bin", ffprobeName) : "",
+    path.join(process.cwd(), "vendor", "ffmpeg-bin", ffprobeName),
+    path.join(os.homedir(), ".local", "bin", ffprobeName),
+    "/opt/homebrew/bin/ffprobe",
+    "/usr/local/bin/ffprobe",
+    ffprobeName,
+  ].filter((x): x is string => Boolean(x));
+  const ffprobe = ffprobeCandidates.find((c) => c === ffprobeName || fsSync.existsSync(c)) || ffprobeName;
+  return { ffmpeg, ffprobe };
 }

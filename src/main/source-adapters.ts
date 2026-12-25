@@ -513,6 +513,11 @@ export class TingwuSourceAdapter implements SourceAdapter {
     return (await this.resolve(url, false, onProgress)).paragraphs;
   }
 
+  async getVideoUrl(url: string): Promise<{ videoUrl: string; referer: string }> {
+    const asset = await this.resolve(url, true);
+    return { videoUrl: asset.videoUrl, referer: sourceReferer(url) };
+  }
+
   private async resolve(url: string, requireVideo = true, onProgress?: (message: string) => void): Promise<TingwuAsset> {
     const transId = getTingwuTransId(url);
     if (!transId) throw new Error("不是有效的通义听悟逐字稿链接");

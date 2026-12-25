@@ -1,0 +1,462 @@
+[
+  {
+    "id": "",
+    "label": "沿用分镜",
+    "seconds": 0
+  },
+  {
+    "id": "none",
+    "label": "取消该层动效",
+    "seconds": 0
+  },
+  {
+    "id": "studio-fade-in",
+    "label": "渐显",
+    "seconds": 0.24
+  },
+  {
+    "id": "studio-slide-down",
+    "label": "向下滑动",
+    "seconds": 0.27
+  },
+  {
+    "id": "studio-slide-right",
+    "label": "向右缓入",
+    "seconds": 0.27
+  },
+  {
+    "id": "recorded-flicker-gather",
+    "label": "闪烁集合",
+    "seconds": 0.77
+  },
+  {
+    "id": "recorded-bright-fade",
+    "label": "亮字渐隐",
+    "seconds": 0.99
+  },
+  {
+    "id": "recorded-light-wave",
+    "label": "光波扩散",
+    "seconds": 0.93
+  },
+  {
+    "id": "recorded-shrink-one",
+    "label": "缩小 I",
+    "seconds": 0.59
+  },
+  {
+    "id": "recorded-right-blur-two",
+    "label": "向右模糊 II",
+    "seconds": 0.89
+  },
+  {
+    "id": "recorded-dissolve-down",
+    "label": "向下溶解",
+    "seconds": 0.55
+  },
+  {
+    "id": "recorded-spray",
+    "label": "喷绘",
+    "seconds": 0.55
+  },
+  {
+    "id": "recorded-grow-two",
+    "label": "生长（二）",
+    "seconds": 0.45
+  },
+  {
+    "id": "recorded-reveal-up",
+    "label": "向上露出",
+    "seconds": 0.74
+  },
+  {
+    "id": "recorded-voice-wave",
+    "label": "呐喊声波",
+    "seconds": 0.79
+  },
+  {
+    "id": "recorded-fold",
+    "label": "折叠",
+    "seconds": 0.69
+  },
+  {
+    "id": "recorded-reveal-down",
+    "label": "向下露出",
+    "seconds": 0.63
+  },
+  {
+    "id": "recorded-afterimage-merge",
+    "label": "叠影并入",
+    "seconds": 1.32
+  },
+  {
+    "id": "recorded-roll-in",
+    "label": "滚入",
+    "seconds": 0.62
+  },
+  {
+    "id": "recorded-reveal-left",
+    "label": "向左露出",
+    "seconds": 0.73
+  },
+  {
+    "id": "recorded-left-blur",
+    "label": "向左模糊",
+    "seconds": 0.39
+  },
+  {
+    "id": "recorded-random-drop",
+    "label": "随机落下",
+    "seconds": 1.08
+  },
+  {
+    "id": "recorded-gather-right",
+    "label": "向右集合",
+    "seconds": 0.76
+  },
+  {
+    "id": "recorded-glitch",
+    "label": "故障",
+    "seconds": 0.6
+  },
+  {
+    "id": "recorded-suction",
+    "label": "吸入",
+    "seconds": 0.48
+  },
+  {
+    "id": "recorded-reveal-right",
+    "label": "向右露出",
+    "seconds": 0.77
+  },
+  {
+    "id": "recorded-grow-one",
+    "label": "生长（一）",
+    "seconds": 0.48
+  },
+  {
+    "id": "recorded-leap-in",
+    "label": "跃进",
+    "seconds": 0.79
+  },
+  {
+    "id": "recorded-laser-etch",
+    "label": "激光雕刻",
+    "seconds": 1.27
+  },
+  {
+    "id": "recorded-rotate-scale",
+    "label": "旋转缩放",
+    "seconds": 0.62
+  },
+  {
+    "id": "recorded-stand-up",
+    "label": "站起",
+    "seconds": 0.76
+  },
+  {
+    "id": "recorded-flip-sweep",
+    "label": "翻动",
+    "seconds": 0.69
+  },
+  {
+    "id": "recorded-left-bounce",
+    "label": "左移弹动",
+    "seconds": 0.72
+  },
+  {
+    "id": "recorded-snow-blur",
+    "label": "雪光模糊",
+    "seconds": 1.25
+  },
+  {
+    "id": "recorded-push-out",
+    "label": "顶出",
+    "seconds": 0.78
+  },
+  {
+    "id": "recorded-converge",
+    "label": "汇聚",
+    "seconds": 0.68
+  },
+  {
+    "id": "recorded-sunrise",
+    "label": "日出",
+    "seconds": 0.82
+  },
+  {
+    "id": "recorded-wave-bounce",
+    "label": "波浪弹入",
+    "seconds": 1.27
+  },
+  {
+    "id": "recorded-stack-up",
+    "label": "向上重叠",
+    "seconds": 0.62
+  },
+  {
+    "id": "recorded-letter-bounce",
+    "label": "逐字弹跳",
+    "seconds": 0.86
+  },
+  {
+    "id": "recorded-fly-down",
+    "label": "向下飞入",
+    "seconds": 0.89
+  },
+  {
+    "id": "recorded-dissolve",
+    "label": "溶解",
+    "seconds": 1.04
+  },
+  {
+    "id": "recorded-blur-roll",
+    "label": "模糊滚动",
+    "seconds": 0.95
+  },
+  {
+    "id": "recorded-swing-out",
+    "label": "甩出",
+    "seconds": 0.83
+  },
+  {
+    "id": "recorded-shake-blur",
+    "label": "抖动模糊",
+    "seconds": 0.75
+  },
+  {
+    "id": "recorded-bloom-ink",
+    "label": "晕开",
+    "seconds": 0.64
+  },
+  {
+    "id": "recorded-slingshot",
+    "label": "弹弓",
+    "seconds": 0.8
+  },
+  {
+    "id": "recorded-letter-twist",
+    "label": "逐字旋入",
+    "seconds": 1.02
+  },
+  {
+    "id": "recorded-retro-type",
+    "label": "复古打字机",
+    "seconds": 0.96
+  },
+  {
+    "id": "recorded-elastic-stretch",
+    "label": "弹性伸缩",
+    "seconds": 0.61
+  },
+  {
+    "id": "recorded-glitch-type",
+    "label": "故障打字机",
+    "seconds": 1.35
+  },
+  {
+    "id": "recorded-somersault",
+    "label": "空翻",
+    "seconds": 1.17
+  },
+  {
+    "id": "recorded-text-flash",
+    "label": "文字闪现",
+    "seconds": 0.7
+  },
+  {
+    "id": "recorded-shrink-from-above",
+    "label": "缩小（从屏幕外向下）",
+    "seconds": 0.64
+  },
+  {
+    "id": "typewriter",
+    "label": "逐字打字",
+    "seconds": 0.7
+  },
+  {
+    "id": "typewriter-caret",
+    "label": "打字光标",
+    "seconds": 0.62
+  },
+  {
+    "id": "slide-in-left",
+    "label": "整词左滑入",
+    "seconds": 0.36
+  },
+  {
+    "id": "wipe-in-left",
+    "label": "向右擦除",
+    "seconds": 0.52
+  },
+  {
+    "id": "focus-in",
+    "label": "模糊",
+    "seconds": 0.5
+  },
+  {
+    "id": "ref3-label-unfold",
+    "label": "细线展开成标签",
+    "seconds": 0.24
+  },
+  {
+    "id": "ref3-vertical-trail",
+    "label": "纵向拖影收清",
+    "seconds": 0.35
+  },
+  {
+    "id": "hf-tracking-in",
+    "label": "收拢",
+    "seconds": 0.34
+  },
+  {
+    "id": "hf-panel-reveal",
+    "label": "标题下方展开说明",
+    "seconds": 0.33
+  },
+  {
+    "id": "hf-iris-reveal",
+    "label": "圆形揭字",
+    "seconds": 0.28
+  },
+  {
+    "id": "hf-rule-lockup",
+    "label": "主词落定后拉线出解释",
+    "seconds": 0.52
+  },
+  {
+    "id": "hf-bracket-draw-in",
+    "label": "关键词两侧描括号",
+    "seconds": 0.32
+  },
+  {
+    "id": "blur-out-up",
+    "label": "向上模糊退场",
+    "seconds": 0.44
+  },
+  {
+    "id": "scale-down-fade",
+    "label": "缩小淡出",
+    "seconds": 0.34
+  },
+  {
+    "id": "whole-card-flip",
+    "label": "左右整卡依次翻开",
+    "seconds": 0.38
+  },
+  {
+    "id": "card-flip-reveal",
+    "label": "卡片原位翻面揭晓",
+    "seconds": 0.32
+  },
+  {
+    "id": "card-group-focus",
+    "label": "并列卡片原位聚焦",
+    "seconds": 0.24
+  },
+  {
+    "id": "heading-to-options",
+    "label": "主词缩小上移，再补齐选项",
+    "seconds": 0.42
+  },
+  {
+    "id": "judgment-stamp",
+    "label": "判断章压下并停住",
+    "seconds": 0.32
+  },
+  {
+    "id": "question-answer-overlay",
+    "label": "问题压暗，短答案居中叠出",
+    "seconds": 0.3
+  },
+  {
+    "id": "select-badge-from-group",
+    "label": "其余校徽退场，选中校徽移位放大",
+    "seconds": 0.32
+  },
+  {
+    "id": "draw-badge-checkmark",
+    "label": "在校徽角上手绘打勾",
+    "seconds": 0.22
+  },
+  {
+    "id": "random-rise-in",
+    "label": "随机上升",
+    "seconds": 0.88
+  },
+  {
+    "id": "letter-blur-in",
+    "label": "逐字模糊",
+    "seconds": 0.94
+  },
+  {
+    "id": "slide-in-up",
+    "label": "向上滑动",
+    "seconds": 0.45
+  },
+  {
+    "id": "scale-settle-small",
+    "label": "缩小（小幅）",
+    "seconds": 0.38
+  },
+  {
+    "id": "bounce-in-up-offscreen",
+    "label": "向上弹入（大幅·从画外底部）",
+    "seconds": 0.82
+  },
+  {
+    "id": "cylinder-up-flip",
+    "label": "向上翻转2",
+    "seconds": 0.67
+  },
+  {
+    "id": "slide-right-extended",
+    "label": "向右缓入",
+    "seconds": 2.5
+  },
+  {
+    "id": "wipe-in-down",
+    "label": "向下擦除",
+    "seconds": 0.54
+  },
+  {
+    "id": "wipe-in-bottom-right",
+    "label": "右下擦入",
+    "seconds": 0.62
+  },
+  {
+    "id": "flip-in-up",
+    "label": "向上翻转",
+    "seconds": 0.72
+  },
+  {
+    "id": "blur-scale-down-in",
+    "label": "模糊缩小",
+    "seconds": 0.56
+  },
+  {
+    "id": "wipe-in-right",
+    "label": "向左擦除",
+    "seconds": 0.54
+  },
+  {
+    "id": "wipe-in-up",
+    "label": "向上擦除",
+    "seconds": 0.54
+  },
+  {
+    "id": "perspective-slide-right",
+    "label": "右缓动移",
+    "seconds": 0.6
+  },
+  {
+    "id": "feather-wipe-to-left",
+    "label": "羽化向左擦开",
+    "seconds": 0.62
+  },
+  {
+    "id": "letter-develop-in",
+    "label": "逐字显影",
+    "seconds": 0.94
+  }
+]

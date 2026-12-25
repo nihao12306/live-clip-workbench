@@ -1,4 +1,6 @@
-node_modules/
+/node_modules/
+!vendor/publisher-core/node_modules/
+!vendor/publisher-core/node_modules/**
 dist/
 dist-electron/
 release/
@@ -8,4 +10,7 @@ ui-smoke.png
 .env
 .DS_Store
 handoff/*实测*/
+handoff/*样片*/
 *.mp4
+vendor/ffmpeg-bin/*
+!vendor/ffmpeg-bin/.gitkeep

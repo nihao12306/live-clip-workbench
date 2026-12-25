@@ -468,6 +468,8 @@ export interface BlindTestSnapshot {
 export interface AppSettings {
   workspacePath: string;
   feishuSyncPath: string;
+  clipShareRootPath?: string;
+  clipShareRemoteUrl?: string;
   feishuAppId: string;
   feishuUpdateFolderToken: string;
   ffmpegPath: string;
@@ -512,6 +514,22 @@ export interface FeishuConnectionInfo {
   connected: boolean;
   appIdConfigured: boolean;
   updateFolderConfigured: boolean;
+  message: string;
+}
+
+export interface ShareConnectionStatus {
+  configured: boolean;
+  connected: boolean;
+  rootPath: string;
+  remoteUrl: string;
+  reconnected?: boolean;
+  reasonCode?:
+    | "ok"
+    | "not_configured"
+    | "unreachable"
+    | "auth_required"
+    | "permission_denied"
+    | "mount_failed";
   message: string;
 }
 
@@ -702,8 +720,8 @@ export interface WorkbenchApi {
   getTextLearningSummary(): Promise<import('./text-selection').TextLearningSummary>;
   getTextExportDestinations(): Promise<Record<string, string>>;
   startTextJobs(inputs: import('./text-selection').TextJobInput[]): Promise<import('./text-selection').TextJob[]>;
-  retryTextJob(jobId: string): Promise<import('./text-selection').TextJob>;
-  resliceTextJob(jobId: string, ranges: import('./text-selection').TextAnalysisRange[]): Promise<import('./text-selection').TextJob>;
+  retryTextJob(jobId: string, maxCandidates?: number): Promise<import('./text-selection').TextJob>;
+  resliceTextJob(jobId: string, ranges: import('./text-selection').TextAnalysisRange[], maxCandidates?: number): Promise<import('./text-selection').TextJob>;
   dismissTextJob(jobId: string): Promise<void>;
   deleteTextJob(jobId: string): Promise<boolean>;
   renameTextJob(jobId: string, name: string, teacher?: string): Promise<import('./text-selection').TextJob>;
@@ -831,4 +849,97 @@ export interface WorkbenchApi {
   installUpdate(request: UpdateInstallRequest): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
   onUpdateDownloadProgress(listener: (progress: UpdateDownloadProgress) => void): () => void;
+  getPublisherState(): Promise<import("./publisher").PublisherStateSnapshot>;
+  syncPublisherSchedule(): Promise<import("./publisher").PublisherStateSnapshot>;
+  setPublisherShareRoot(folderPath: string): Promise<import("./publisher").PublisherStateSnapshot>;
+  getShareStorageStatus(): Promise<ShareConnectionStatus>;
+  reconnectShareStorage(remoteUrlOverride?: string): Promise<ShareConnectionStatus>;
+  detectShareRemoteUrl(localPath: string): Promise<string>;
+  ensurePublisherAccount(input: {
+    teacherName: string;
+    platform: import("./publisher").PublisherPlatform;
+    label?: string;
+  }): Promise<import("./publisher").PublisherStateSnapshot>;
+  openPublisherAccountBrowser(accountId: string): Promise<import("./publisher").PublisherBrowserSessionView>;
+  confirmPublisherAccountBinding(accountId: string): Promise<import("./publisher").PublisherStateSnapshot>;
+  inspectPublisherAccount(accountId: string): Promise<import("./publisher").PublisherCheckView>;
+  closePublisherAccountBrowser(accountId: string): Promise<import("./publisher").PublisherStateSnapshot>;
+  unbindPublisherAccount(accountId: string): Promise<import("./publisher").PublisherStateSnapshot>;
+  startPublisherJob(input: import("./publisher").StartPublishRequest): Promise<{ batchId: string; runs: import("./publisher").PublisherRunView[] }>;
+  cancelPublisherRun(runId: string): Promise<import("./publisher").PublisherStateSnapshot>;
+  inspectPublisherRunResult(runId: string): Promise<import("./publisher").PublisherStateSnapshot>;
+  openPublisherWorkUrl(runId: string): Promise<void>;
+  downloadPublisherClipToLocal(input: {
+    contentCode?: string;
+    title: string;
+    videoPath?: string;
+    landscapeCoverPath?: string;
+    portraitCoverPath?: string;
+  }): Promise<import("./publisher").DownloadClipResult>;
+  generatePublishCopy(input: {
+    teacher: string;
+    title: string;
+    transcript?: string;
+  }): Promise<import("./publisher").GeneratedPublishCopy>;
+  saveTeacherCommonTags(input: {
+    teacher: string;
+    tags: string[];
+  }): Promise<import("./publisher").PublisherStateSnapshot>;
+  reserveScheduleSlots(
+    input: import("./publisher").ReserveSlotsRequest,
+  ): Promise<{ createdCount: number; labels: string[]; state: import("./publisher").PublisherStateSnapshot }>;
+  handleDueMissingSlot(
+    input: import("./publisher").DueSlotActionRequest,
+  ): Promise<import("./publisher").PublisherStateSnapshot>;
+  onPublisherUpdate(listener: () => void): () => void;
+  produceClipAuto(
+    input: import("./publisher").AutoProductionRequest,
+  ): Promise<import("./publisher").AutoProductionResult>;
+  cancelClipAutoProduction(): Promise<{ canceled: boolean }>;
+  enqueueClipAutoProduction(
+    input: import("./publisher").AutoProductionRequest,
+  ): Promise<import("./publisher").AutoProductionTaskItem>;
+  listAutoProductionTasks(): Promise<import("./publisher").AutoProductionTaskItem[]>;
+  cancelAutoProductionTask(taskId: string): Promise<{ canceled: boolean }>;
+  clearFinishedAutoProductionTasks(): Promise<import("./publisher").AutoProductionTaskItem[]>;
+  onAutoProductionProgress(
+    listener: (progress: import("./publisher").AutoProductionProgress) => void,
+  ): () => void;
+  onAutoProductionTasksUpdate(
+    listener: (tasks: import("./publisher").AutoProductionTaskItem[]) => void,
+  ): () => void;
+  listReviewableClips(): Promise<Array<{
+    candidateId: string;
+    title: string;
+    teacher: string;
+    contentCode: string;
+    videoPath: string;
+    srtPath?: string;
+    hasDraft: boolean;
+  }>>;
+  getReviewContext(candidateId: string): Promise<import("./jianying-review").ReviewContext>;
+  saveReviewDraft(patch: import("./jianying-review").JianyingReviewPatchV1): Promise<{ ok: boolean; saved_at: string }>;
+  getJianyingStatus(): Promise<import("./jianying-review").JianyingClientStatus>;
+  submitReviewToJianying(input: {
+    patch: import("./jianying-review").JianyingReviewPatchV1;
+    request_id: string;
+    export_after_edit?: false;
+    attachment_paths?: string[];
+  }): Promise<import("./jianying-review").SubmitJianyingResult>;
+  pollJianyingTask(input: import("./jianying-review").PollJianyingTaskInput): Promise<import("./jianying-review").PollJianyingTaskResult>;
+  openInJianying(projectId: string): Promise<{ ok: boolean; message?: string }>;
+  listTeacherBeautyProfiles(): Promise<import("./jianying-review").TeacherBeautyProfile[]>;
+  saveTeacherBeautyProfile(profile: import("./jianying-review").TeacherBeautyProfile): Promise<import("./jianying-review").TeacherBeautyProfile>;
+  syncPatchToEditMachine(patch: import("./jianying-review").JianyingReviewPatchV1): Promise<{
+    ok: boolean;
+    sync_target?: string;
+    message?: string;
+  }>;
+  rerenderReviewClip(
+    input: import("./jianying-review").RerenderReviewClipInput,
+  ): Promise<import("./jianying-review").RerenderReviewClipResult>;
+  rerenderReviewCovers(
+    input: import("./jianying-review").RerenderReviewCoversInput,
+  ): Promise<import("./jianying-review").RerenderReviewCoversResult>;
+  revealFileInFinder(filePath: string): Promise<{ ok: boolean }>;
 }

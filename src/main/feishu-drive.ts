@@ -676,9 +676,8 @@ export class FeishuDriveService {
     };
   }
 
-  async downloadMinutesMedia(
+  async getMinutesMediaUrl(
     minuteToken: string,
-    destination: string,
     signal?: AbortSignal,
   ): Promise<string> {
     let data: FeishuMinutesMediaData;
@@ -693,7 +692,16 @@ export class FeishuDriveService {
     if (!data.download_url) {
       throw new Error("飞书妙记没有返回可下载的视频地址，请确认当前账号有下载权限");
     }
-    return this.downloadExternalFile(data.download_url, destination, signal);
+    return data.download_url;
+  }
+
+  async downloadMinutesMedia(
+    minuteToken: string,
+    destination: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const downloadUrl = await this.getMinutesMediaUrl(minuteToken, signal);
+    return this.downloadExternalFile(downloadUrl, destination, signal);
   }
 
   async downloadMinutesTranscript(

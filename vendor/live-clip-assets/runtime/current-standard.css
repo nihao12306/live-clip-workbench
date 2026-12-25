@@ -1,0 +1,50 @@
+@font-face{font-family:Caption;src:url(caption-heavy.ttf) format("truetype");font-display:block}
+@font-face{font-family:School;src:url(school-regular.ttf) format("truetype");font-display:block}
+@font-face{font-family:Upper;src:url(upper-alimama.ttf) format("truetype");font-display:block}
+.positioned{font-family:Upper,Caption,sans-serif}
+.positioned.anchor-center.has-position-motion{transform:translate(calc(-50% + var(--shift-x,0px)),calc(-50% + var(--shift-y,0px)))}
+.positioned.anchor-left-center.has-position-motion{transform:translate(var(--shift-x,0px),calc(-50% + var(--shift-y,0px)))}
+.positioned.anchor-left.has-position-motion{transform:translate(var(--shift-x,0px),var(--shift-y,0px))}
+#footage-window{position:absolute;inset:0;overflow:hidden;z-index:1;visibility:hidden;
+  clip-path:inset(882px 0 0);mask-image:linear-gradient(to bottom,transparent 882px,black 929px)}
+#footage-zoom{position:absolute;inset:0}
+#footage-zoomed{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.positioned,.positioned *{-webkit-text-stroke-width:0}
+.caption{font-family:Caption,sans-serif;text-shadow:0 7px 16px rgb(0 0 0/.92)}
+.school:not(.comparison-sign),.crest-tag,.school-list{font-family:School,Caption,sans-serif}
+.area{font-family:Upper,Caption,sans-serif}
+.area .animated{padding:0;background:none;border:0}
+.area .animated::before{content:"";position:absolute;inset-inline-start:-.21875em;top:50%;width:1em;height:1em;transform:translateY(-50%);background:url(location-pin.png) center/contain no-repeat;pointer-events:none}
+.major .animated{padding:11px 15px;background:rgb(255 255 255/.65);color:#000;line-height:1.04;text-shadow:none;border-radius:1px}
+.attendance-card .animated{min-width:0}
+.company .animated,.company:is([data-cue]) .animated{position:relative;background:none;border:0;border-radius:0;padding:0 0 0 21px;line-height:1.18;color:#fff;text-shadow:0 2px 3px rgb(0 0 0/.88)}
+.company .animated::before,.school-list .animated::before{content:"";position:absolute;left:0;top:.41em;width:.17em;height:.17em;border-radius:50%;background:#DFD37C}
+.school-list .animated{padding-left:20px}
+.company-year{font-family:Caption,sans-serif;text-shadow:0 4px 10px rgb(0 0 0/.85)}
+.person.white80 .animated{padding:11px 15px;background:rgb(255 255 255/.65);color:#000;text-shadow:none;border-radius:1px;line-height:1.04}
+.count.white-gold-count .animated{background:rgb(255 255 255/.65);padding:11px 15px;border-radius:1px;color:#DFD37C;text-shadow:0 2px 3px rgb(0 0 0/.88);line-height:1.04}
+.search .animated,.search.matched-search .animated,.search.white-search .animated{width:max-content;max-width:858px;gap:16px;padding:11px 15px;box-sizing:border-box;border:0;border-radius:1px;background:rgb(255 255 255/.65);color:#000;text-shadow:none;font-family:Caption,sans-serif}
+.search i,.search.white-search i{flex:none;border-color:#000;filter:none}
+.search i::after{background:#000}
+.crest .animated{padding:0;margin:0}
+.crest-tag{transform:none;max-width:315px;padding:6px 9px;border-radius:1px;background:rgb(255 255 255/.86);color:#000;text-shadow:none;white-space:nowrap}
+.comparison-sign{font-family:Caption,sans-serif}
+
+/* 工作台手动切换卡片时采用同一套参数。 */
+.positioned[data-card-style="fixed-cards-white-black"] .animated{background:rgba(255,255,255,.65);color:#000;text-shadow:none;padding:11px 15px;border:0;border-radius:1px;line-height:1.04}
+.positioned[data-card-style="fixed-cards-pale-yellow-black"] .animated{background:#FFEA8B;color:#000;text-shadow:none;padding:11px 15px;border:0;border-radius:1px;line-height:1.04}
+.positioned[data-card-style="fixed-cards-white-gold"] .animated{background:rgba(255,255,255,.65);color:#DFD37C;text-shadow:0 2px 3px rgba(0,0,0,.88);padding:11px 15px;border:0;border-radius:1px;line-height:1.04}
+.positioned[data-card-style="fixed-cards-yellow-white"] .animated{background:rgba(255,243,112,.65);color:#FFF;text-shadow:0 2px 3px rgba(0,0,0,.88);padding:11px 15px;border:0;border-radius:1px;line-height:1.04}
+.crest-tag{padding:11px 15px;background:rgb(255 255 255/.65);line-height:1.04}
+.company:is([data-cue]):not([data-card-style]:not([data-card-style=""])) .animated{color:var(--color,#fff);text-shadow:0 7px 16px rgb(0 0 0/.92)}
+.company-wrap{width:max-content;max-width:var(--company-column-width);white-space:normal;text-wrap:balance;overflow-wrap:anywhere}
+.company-column-left{--company-column-width:426px}
+.company-column-right{--company-column-width:492px}
+.company-column-full{--company-column-width:900px}
+.positioned[data-manual-wrap],.crest-tag[data-manual-wrap]{width:max-content;max-width:none;white-space:pre;overflow-wrap:normal;text-wrap:nowrap}
+.editable-text [data-line-break]{display:inline!important;white-space:pre!important}
+.company-pair .animated{padding:11px 15px;background:#FFEA8B;color:#000;text-shadow:none;border-radius:1px;line-height:1.04}
+.pathway-arrow .animated{font-family:Caption,sans-serif;color:#DFD37C}
+.positioned.area .animated{padding-inline-start:.72em}
+.positioned.area:is([data-card-style^="fixed-cards-"]) .animated{padding-inline-start:calc(.72em + 15px)}
+.positioned.area:is([data-card-style^="fixed-cards-"]) .animated::before{inset-inline-start:calc(15px - .21875em)}

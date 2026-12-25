@@ -1,0 +1,52 @@
+[
+  {
+    "id": "",
+    "label": "沿用分镜样式",
+    "detail": "按当前分镜设计",
+    "background": null,
+    "color": null,
+    "shadow": null,
+    "padding": null,
+    "radius": null
+  },
+  {
+    "id": "fixed-cards-white-black",
+    "label": "白底黑字",
+    "detail": "白底 65% · 纯黑字",
+    "background": "rgba(255,255,255,.65)",
+    "color": "#000",
+    "shadow": "none",
+    "padding": "11px 15px",
+    "radius": "1px"
+  },
+  {
+    "id": "fixed-cards-pale-yellow-black",
+    "label": "浅黄底黑字",
+    "detail": "浅黄底 100% · 纯黑字",
+    "background": "#FFEA8B",
+    "color": "#000",
+    "shadow": "none",
+    "padding": "11px 15px",
+    "radius": "1px"
+  },
+  {
+    "id": "fixed-cards-white-gold",
+    "label": "白底金黄字",
+    "detail": "白底 65% · 金黄字",
+    "background": "rgba(255,255,255,.65)",
+    "color": "#DFD37C",
+    "shadow": "0 2px 3px rgba(0,0,0,.88)",
+    "padding": "11px 15px",
+    "radius": "1px"
+  },
+  {
+    "id": "fixed-cards-yellow-white",
+    "label": "黄底白字",
+    "detail": "黄底 65% · 白字",
+    "background": "rgba(255,243,112,.65)",
+    "color": "#FFF",
+    "shadow": "0 2px 3px rgba(0,0,0,.88)",
+    "padding": "11px 15px",
+    "radius": "1px"
+  }
+]

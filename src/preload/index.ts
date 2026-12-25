@@ -10,8 +10,8 @@ const api: WorkbenchApi = {
   getTextLearningSummary: () => ipcRenderer.invoke('text:learning-summary'),
   getTextExportDestinations: () => ipcRenderer.invoke('text:export-destinations'),
   startTextJobs: inputs => ipcRenderer.invoke('text:start', inputs),
-  retryTextJob: jobId => ipcRenderer.invoke('text:retry', jobId),
-  resliceTextJob: (jobId, ranges) => ipcRenderer.invoke('text:reslice', jobId, ranges),
+  retryTextJob: (jobId, maxCandidates) => ipcRenderer.invoke('text:retry', jobId, maxCandidates),
+  resliceTextJob: (jobId, ranges, maxCandidates) => ipcRenderer.invoke('text:reslice', jobId, ranges, maxCandidates),
   dismissTextJob: jobId => ipcRenderer.invoke('text:dismiss', jobId),
   deleteTextJob: jobId => ipcRenderer.invoke('text:delete', jobId),
   renameTextJob: (jobId, name, teacher) => ipcRenderer.invoke('text:rename', jobId, name, teacher),
@@ -105,6 +105,65 @@ const api: WorkbenchApi = {
     ipcRenderer.on("updates:download-progress", wrapped);
     return () => ipcRenderer.removeListener("updates:download-progress", wrapped);
   },
+  getPublisherState: () => ipcRenderer.invoke("publisher:state"),
+  syncPublisherSchedule: () => ipcRenderer.invoke("publisher:sync"),
+  setPublisherShareRoot: (folderPath) => ipcRenderer.invoke("publisher:set-root", folderPath),
+  getShareStorageStatus: () => ipcRenderer.invoke("share:status"),
+  reconnectShareStorage: (remoteUrlOverride) => ipcRenderer.invoke("share:reconnect", remoteUrlOverride),
+  detectShareRemoteUrl: (localPath) => ipcRenderer.invoke("share:detect-remote", localPath),
+  ensurePublisherAccount: (input) => ipcRenderer.invoke("publisher:ensure-account", input),
+  openPublisherAccountBrowser: (accountId) => ipcRenderer.invoke("publisher:open-browser", accountId),
+  confirmPublisherAccountBinding: (accountId) => ipcRenderer.invoke("publisher:confirm-binding", accountId),
+  inspectPublisherAccount: (accountId) => ipcRenderer.invoke("publisher:inspect-account", accountId),
+  closePublisherAccountBrowser: (accountId) => ipcRenderer.invoke("publisher:close-browser", accountId),
+  unbindPublisherAccount: (accountId) => ipcRenderer.invoke("publisher:unbind-account", accountId),
+  startPublisherJob: (input) => ipcRenderer.invoke("publisher:start", input),
+  cancelPublisherRun: (runId) => ipcRenderer.invoke("publisher:cancel", runId),
+  inspectPublisherRunResult: (runId) => ipcRenderer.invoke("publisher:inspect-run", runId),
+  openPublisherWorkUrl: (runId) => ipcRenderer.invoke("publisher:open-work", runId),
+  downloadPublisherClipToLocal: (input) => ipcRenderer.invoke("publisher:download-local", input),
+  generatePublishCopy: (input) => ipcRenderer.invoke("publisher:generate-copy", input),
+  saveTeacherCommonTags: (input) => ipcRenderer.invoke("publisher:save-common-tags", input),
+  reserveScheduleSlots: (input) => ipcRenderer.invoke("publisher:reserve-slots", input),
+  handleDueMissingSlot: (input) => ipcRenderer.invoke("publisher:due-action", input),
+  onPublisherUpdate: (listener) => {
+    const wrapped = () => listener();
+    ipcRenderer.on("publisher:update", wrapped);
+    return () => ipcRenderer.removeListener("publisher:update", wrapped);
+  },
+  produceClipAuto: (input) => ipcRenderer.invoke("auto-produce:run", input),
+  cancelClipAutoProduction: () => ipcRenderer.invoke("auto-produce:cancel"),
+  enqueueClipAutoProduction: (input) => ipcRenderer.invoke("auto-produce:enqueue", input),
+  listAutoProductionTasks: () => ipcRenderer.invoke("auto-produce:list-tasks"),
+  cancelAutoProductionTask: (taskId) => ipcRenderer.invoke("auto-produce:cancel-task", taskId),
+  clearFinishedAutoProductionTasks: () => ipcRenderer.invoke("auto-produce:clear-finished"),
+  onAutoProductionProgress: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) => {
+      listener(progress);
+    };
+    ipcRenderer.on("auto-produce:progress", wrapped);
+    return () => ipcRenderer.removeListener("auto-produce:progress", wrapped);
+  },
+  onAutoProductionTasksUpdate: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, tasks: Parameters<typeof listener>[0]) => {
+      listener(tasks);
+    };
+    ipcRenderer.on("auto-produce:tasks-update", wrapped);
+    return () => ipcRenderer.removeListener("auto-produce:tasks-update", wrapped);
+  },
+  listReviewableClips: () => ipcRenderer.invoke("review:list-clips"),
+  getReviewContext: (candidateId) => ipcRenderer.invoke("review:get-context", candidateId),
+  saveReviewDraft: (patch) => ipcRenderer.invoke("review:save-draft", patch),
+  getJianyingStatus: () => ipcRenderer.invoke("review:jianying-status"),
+  submitReviewToJianying: (input) => ipcRenderer.invoke("review:submit-jianying", input),
+  pollJianyingTask: (input) => ipcRenderer.invoke("review:poll-task", input),
+  openInJianying: (projectId) => ipcRenderer.invoke("review:open-jianying", projectId),
+  listTeacherBeautyProfiles: () => ipcRenderer.invoke("review:list-beauty-profiles"),
+  saveTeacherBeautyProfile: (profile) => ipcRenderer.invoke("review:save-beauty-profile", profile),
+  syncPatchToEditMachine: (patch) => ipcRenderer.invoke("review:sync-patch", patch),
+  rerenderReviewClip: (input) => ipcRenderer.invoke("review:rerender-clip", input),
+  rerenderReviewCovers: (input) => ipcRenderer.invoke("review:rerender-covers", input),
+  revealFileInFinder: (filePath) => ipcRenderer.invoke("shell:reveal-file", filePath),
 };
 
 contextBridge.exposeInMainWorld("workbench", api);

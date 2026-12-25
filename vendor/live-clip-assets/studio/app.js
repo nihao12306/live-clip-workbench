@@ -1,0 +1,842 @@
+const $=id=>document.getElementById(id), v=$('v'), cv=$('cv'), g=cv.getContext('2d'), gold='#F3DF87'
+let d,current,logos=new Map(),dirty=false,drag=null
+const styles={
+  schoolgrid:['多校并列',null,gold],
+  plain:['无框浅金大字',null,gold],
+  major:['奶油金词卡',gold,'#0F172A'],
+  white:['白底数据卡','#FFFFFF','#0F172A'],
+  cream:['白底金字','#FFFFFF','#B4831D'],
+  yellow:['暖金白字','#EAB308','#0F172A'],
+  school:['校徽与数据标',null,gold],
+  pair:['并列双项',null,gold],
+  compare:['双校对比',null,gold],
+  group:['逐词累加标签',null,gold],
+  flowchart:['极简步骤卡',null,gold],
+  bars:['极简柱状图',null,gold],
+  specs:['极简要点卡',null,gold],
+  summary:['一图总结卡',null,gold]
+}
+function active(t){return d.cues.find(c=>c.start<=t&&t<c.end)||(t>=d.duration-.001?d.cues.at(-1):null)}
+function roundRect(x,y,w,h,r){
+  g.beginPath();g.moveTo(x+r,y);g.lineTo(x+w-r,y);g.quadraticCurveTo(x+w,y,x+w,y+r)
+  g.lineTo(x+w,y+h-r);g.quadraticCurveTo(x+w,y+h,x+w-r,y+h);g.lineTo(x+r,y+h)
+  g.quadraticCurveTo(x,y+h,x,y+h-r);g.lineTo(x,y+r);g.quadraticCurveTo(x,y,x+r,y);g.closePath()
+}
+function drawCrest(im,cx,cy,r){
+  if(!im)return
+  g.save()
+  g.beginPath();g.arc(cx,cy,r+5,0,Math.PI*2);g.fillStyle='rgba(255,255,255,0.95)';g.shadowColor='#0008';g.shadowBlur=14;g.shadowOffsetY=4;g.fill()
+  g.shadowColor='transparent'
+  g.beginPath();g.arc(cx,cy,r,0,Math.PI*2);g.clip()
+  g.drawImage(im,cx-r,cy-r,2*r,2*r)
+  g.restore()
+}
+function fontStack(font){
+  const pref=d&&d.fontFamily?d.fontFamily:''
+  if(pref==='puhuiti'&&d.fonts&&d.fonts.puhuiti)return 'puhuiti, '+font+', "PingFang SC", "Microsoft YaHei", sans-serif'
+  if(pref==='douyin'&&d.fonts&&d.fonts.douyin)return 'douyin, '+font+', "PingFang SC", "Microsoft YaHei", sans-serif'
+  return font+', puhuiti, "PingFang SC", "Microsoft YaHei", sans-serif'
+}
+function line(text,x,y,size,font,color,bg,hi='',limit=910){
+  if(!text)return
+  g.save();g.translate(x,y);g.font=(d.fonts&&d.fonts[font]?'':'bold ')+size+'px '+fontStack(font)
+  g.textBaseline='middle';let w=g.measureText(text).width
+  g.scale(Math.min(1,limit/(w+30)),Math.min(1,limit/(w+30)))
+  if(bg){
+    g.fillStyle=bg
+    roundRect(-w/2-18,-size*.54-10,w+36,size*1.08+20,14);g.fill()
+  }
+  if(!bg||color!='black'){g.shadowColor='#000e';g.shadowBlur=bg?4:16;g.shadowOffsetY=bg?2:7}
+  let i=hi?text.indexOf(hi):-1,offset=-w/2
+  for(let s of i<0?[text]:[text.slice(0,i),hi,text.slice(i+hi.length)]){
+    g.fillStyle=s===hi?gold:color;g.fillText(s,offset,0);offset+=g.measureText(s).width
+  }
+  g.restore()
+}
+function applyMotionTransform(c,a){
+  const m=c.motion||'still'
+  if(m==='still')return {p:1,wipe:1}
+  const custom=(d.customMotions||{})[m]
+  const dur=custom&&custom.duration?custom.duration:(m==='wipe'?0.34:m==='scaleFade'?0.30:0.26)
+  const raw=Math.min(1,Math.max(0,a/dur))
+  const easeOut=1-Math.pow(1-raw,3)
+  if(custom&&custom.from){
+    const f=custom.from
+    const os=custom.overshoot||1
+    const p=os>1?Math.min(os,easeOut*os)-(raw>0.7?(raw-0.7)/0.3*(os-1):0):easeOut
+    const tx=(f.tx||0)*(1-easeOut), ty=(f.ty||0)*(1-easeOut)
+    const sc=(f.scale!==undefined?f.scale:1)+(1-(f.scale!==undefined?f.scale:1))*p
+    const rot=((f.rotateDeg||0)*(1-easeOut))*Math.PI/180
+    const al=(f.alpha!==undefined?f.alpha:0)+(1-(f.alpha!==undefined?f.alpha:0))*easeOut
+    g.translate(tx,ty);if(rot)g.rotate(rot);g.scale(sc,sc);g.globalAlpha*=al
+    return {p:easeOut,wipe:custom.wipeDir?easeOut:1}
+  }
+  if(m==='pop'){
+    const k=raw<0.72?0.68+0.39*(raw/0.72):1.07-0.07*((raw-0.72)/0.28)
+    g.scale(k,k);g.globalAlpha*=easeOut
+  }else if(m==='rise'){
+    g.translate(0,(1-easeOut)*44);g.globalAlpha*=easeOut
+  }else if(m==='fade'){
+    g.globalAlpha*=easeOut
+  }else if(m==='slideLeft'){
+    g.translate((1-easeOut)*110,0);g.globalAlpha*=easeOut
+  }else if(m==='slideRight'){
+    g.translate(-(1-easeOut)*110,0);g.globalAlpha*=easeOut
+  }else if(m==='stamp'){
+    const k=1.42-0.42*easeOut
+    g.scale(k,k);g.globalAlpha*=Math.min(1,raw*2.4)
+  }else if(m==='scaleFade'){
+    const k=0.90+0.10*easeOut
+    g.scale(k,k);g.globalAlpha*=easeOut
+  }else if(m==='wipe'){
+    g.globalAlpha*=Math.min(1,raw*2.2)
+    return {p:easeOut,wipe:easeOut}
+  }
+  return {p:easeOut,wipe:1}
+}
+function wrapTextLines(text,maxW,fontSpec,maxLines=2){
+  const s=String(text||'').trim()
+  if(!s)return []
+  g.save();g.font=fontSpec
+  if(g.measureText(s).width<=maxW){g.restore();return [s]}
+  const lines=[]
+  let cur=''
+  for(const ch of s){
+    const next=cur+ch
+    if(g.measureText(next).width>maxW&&cur){
+      lines.push(cur)
+      cur=ch
+      if(lines.length>=maxLines-1){
+        // Put the remainder on the last line (caller can fit-scale if still wide — ZERO char truncation!)
+        const restIdx=lines.join('').length
+        lines.push(s.slice(restIdx))
+        g.restore()
+        return lines
+      }
+    }else cur=next
+  }
+  if(cur)lines.push(cur)
+  g.restore()
+  return lines
+}
+function drawFittedText(text,x,y,maxW,fontSpec,color,align='left'){
+  if(!text)return
+  g.save()
+  g.font=fontSpec;g.fillStyle=color;g.textAlign=align;g.textBaseline='middle'
+  const w=g.measureText(text).width
+  if(w>maxW&&maxW>20){
+    const sc=maxW/w
+    g.translate(x,y);g.scale(sc,sc);g.fillText(text,0,0)
+  }else{
+    g.fillText(text,x,y)
+  }
+  g.restore()
+}
+function drawWrappedBlock(text,x,y,maxW,lineH,fontSpec,color,maxLines=2,align='left'){
+  const lines=wrapTextLines(text,maxW,fontSpec,maxLines)
+  if(!lines.length)return 0
+  const startY=lines.length===1?y:y-((lines.length-1)*lineH)/2
+  lines.forEach((ln,idx)=>{
+    drawFittedText(ln,x,startY+idx*lineH,maxW,fontSpec,color,align)
+  })
+  return lines.length
+}
+function drawStarfieldBands(){
+  // Subtle crisp starlight dust on top (y=0..420) & bottom (y=1524..1920) black bands (matching 曾老师 reference!)
+  if(!d||!d.blackBandMode)return
+  g.save()
+  for(let j=1;j<=72;j++){
+    const x=(j*251+37)%1080
+    const yTop=(j*j*23+19)%414
+    const yBot=1528+((j*j*31+43)%388)
+    const r=(j%3===0)?1.9:1.2
+    const al=(0.14+(j%5)*0.055).toFixed(2)
+    g.fillStyle='rgba(255,255,255,'+al+')'
+    g.beginPath();g.arc(x,yTop,r,0,Math.PI*2);g.fill()
+    g.beginPath();g.arc((x+413)%1080,yBot,r,0,Math.PI*2);g.fill()
+  }
+  g.restore()
+}
+function drawPersistentSidebar(t,c){
+  // Persistent Left Big-Picture HUD Rail (matching 锐哥说升学: rock-steady, NEVER flashes, smooth royal-blue highlight!)
+  const sb=d&&d.sidebar
+  if(!sb||!sb.items||!sb.items.length)return
+  if(c&&c.layout==='pip_full')return
+  const startCue=d.cues.find(x=>x.id===sb.startCueId)||d.cues[0]
+  const startT=startCue?startCue.start:0
+  if(t<startT)return
+  const introP=Math.min(1,Math.max(0,(t-startT)/0.30))
+  const introEase=1-Math.pow(1-introP,3)
+
+  const activeArr=(c&&Array.isArray(c.railActive))?c.railActive:[]
+  const badges=(c&&c.railBadges&&typeof c.railBadges==='object')?c.railBadges:{}
+  const prevCueIdx=c?d.cues.indexOf(c)-1:-1
+  const prevCue=prevCueIdx>=0?d.cues[prevCueIdx]:null
+  const prevActive=(prevCue&&Array.isArray(prevCue.railActive))?prevCue.railActive:[]
+  const transP=c?Math.min(1,Math.max(0,(t-c.start)/0.22)):1
+  const transEase=1-Math.pow(1-transP,3)
+
+  const items=sb.items.slice(0,6)
+  const x0=26, y0=452, w=296, rowH=64, gap=10
+  g.save()
+  g.globalAlpha*=introEase
+  g.translate((1-introEase)*-26,0)
+
+  let curY=y0
+  if(sb.title){
+    roundRect(x0,curY,w,42,10)
+    g.fillStyle='rgba(12,16,24,0.72)';g.fill()
+    g.strokeStyle='rgba(255,255,255,0.16)';g.lineWidth=1.5;g.stroke()
+    drawFittedText(sb.title,x0+18,curY+22,w-36,'800 24px '+fontStack('upper'),'#F3DF87','left')
+    curY+=50
+  }
+
+  items.forEach((it,idx)=>{
+    const isNow=activeArr.includes(idx)
+    const wasBefore=prevActive.includes(idx)
+    const blend=isNow?(wasBefore?1:transEase):(wasBefore?(1-transEase):0)
+    const badge=badges[String(idx)]||''
+    const nudgeX=blend*8
+
+    g.save()
+    g.translate(nudgeX,0)
+    roundRect(x0,curY,w,rowH,12)
+    // Smooth crossfade from translucent dark glass to clean Academic Royal Blue (#2563EB)
+    const rCol=Math.round(12+(37-12)*blend)
+    const gCol=Math.round(16+(99-16)*blend)
+    const bCol=Math.round(24+(235-24)*blend)
+    const aCol=(0.66+(0.93-0.66)*blend).toFixed(3)
+    g.fillStyle='rgba('+rCol+','+gCol+','+bCol+','+aCol+')';g.fill()
+    g.strokeStyle=blend>0.4?'rgba(147,197,253,'+(0.35+0.55*blend).toFixed(2)+')':'rgba(255,255,255,0.16)'
+    g.lineWidth=blend>0.4?2.2:1.4;g.stroke()
+
+    // Compact code square (1, 2, 3... or A, B, C...)
+    const codeX=x0+12, codeY=curY+14, codeS=36
+    roundRect(codeX,codeY,codeS,codeS,8)
+    g.fillStyle=blend>0.5?'#FFFFFF':'rgba(255,255,255,0.18)';g.fill()
+    drawFittedText(it.code||String(idx+1),codeX+codeS/2,codeY+codeS/2+1,codeS-6,'900 23px '+fontStack('upper'),blend>0.5?'#1D4ED8':'#E2E8F0','center')
+
+    // Optional right-side tier badge (T1/T2/T3/首选)
+    let badgeW=0
+    if(badge){
+      const bFont='900 20px '+fontStack('upper')
+      g.font=bFont
+      badgeW=Math.min(78,Math.max(44,g.measureText(badge).width+18))
+      const bx=x0+w-10-badgeW, by=curY+16, bh=32
+      roundRect(bx,by,badgeW,bh,7)
+      const isTop=/^(T1|首选|推荐|第一|✓)$/.test(badge)
+      g.fillStyle=isTop?'#F3DF87':'rgba(255,255,255,0.20)';g.fill()
+      drawFittedText(badge,bx+badgeW/2,by+bh/2+1,badgeW-8,bFont,isTop?'#0F172A':'#FFFFFF','center')
+    }
+
+    // School/item name
+    const nameMaxW=w-64-(badgeW?badgeW+14:12)
+    if(it.sub){
+      drawFittedText(it.name,x0+58,curY+22,nameMaxW,'900 26px '+fontStack('upper'),'#FFFFFF','left')
+      drawFittedText(it.sub,x0+58,curY+47,nameMaxW,'600 19px '+fontStack('caption'),blend>0.5?'rgba(219,234,254,0.95)':'rgba(203,213,225,0.82)','left')
+    }else{
+      drawFittedText(it.name,x0+58,curY+rowH/2+1,nameMaxW,'900 27px '+fontStack('upper'),'#FFFFFF','left')
+    }
+    g.restore()
+    curY+=rowH+gap
+  })
+  g.restore()
+}
+function drawFullPipBackdrop(c){
+  // Clean calm editorial slate-navy backdrop (y=416..1532) — restrained 3-color palette!
+  g.save()
+  const grad=g.createLinearGradient(0,416,0,1532)
+  grad.addColorStop(0,'rgba(11,16,30,0.98)')
+  grad.addColorStop(1,'rgba(16,24,42,0.99)')
+  g.fillStyle=grad
+  g.fillRect(0,416,1080,1116)
+  const glow=g.createRadialGradient(240,540,30,240,540,600)
+  glow.addColorStop(0,'rgba(37,99,235,0.16)')
+  glow.addColorStop(1,'rgba(37,99,235,0)')
+  g.fillStyle=glow
+  g.fillRect(0,416,1080,1116)
+  g.fillStyle='rgba(243,223,135,0.36)'
+  g.fillRect(48,422,984,2)
+  g.fillRect(48,1524,984,2)
+  g.restore()
+}
+function draw(t){
+  g.clearRect(0,0,1080,1920)
+  drawStarfieldBands()
+  if(d.title&&d.title.length){
+    let grad=g.createLinearGradient(0,0,1080,510);grad.addColorStop(0,'#080e31');grad.addColorStop(1,'#283b83');g.fillStyle=grad;g.fillRect(0,0,1080,510)
+    for(let j=1;j<=135;j++){g.fillStyle='#ffffff85';g.fillRect((j*229)%1080,(j*j*17)%510,j%3+1,j%3+1)}
+    d.title.slice(0,2).forEach((s,i)=>line(s,540,i?364:225,91,'upper',i?gold:'white'))
+  }
+  const c=active(t);if(v)v.style.transform='none'
+  if(!c)return
+  const isFullPip=c.layout==='pip_full'
+  if(isFullPip)drawFullPipBackdrop(c)
+  drawPersistentSidebar(t,c)
+
+  const a=t-c.start-(c.delay||0)
+  let z=1+((c.zoom||1)-1)*Math.sin(Math.PI*(t-c.start)/Math.max(0.05,c.end-c.start))**2
+  if(v)v.style.transform='scale('+z+')'
+
+  const hasUpper=Boolean(c.upper)&&(a>=0||c.cardContinued)
+  if(hasUpper){
+    const anchorX=isFullPip?540:c.ux
+    const anchorY=isFullPip?940:c.uy
+    const stepAnim=c.stepJustRevealed?Math.min(1,Math.max(0,a/0.26)):1
+    const stepEase=1-Math.pow(1-stepAnim,3)
+    const stepReady=!c.stepJustRevealed||a>=0
+    g.save()
+    g.translate(anchorX,anchorY)
+    const outerMotionCue=c.cardContinued?Object.assign({},c,{motion:'still'}):c
+    const {p,wipe}=applyMotionTransform(outerMotionCue,Math.max(0,a))
+    if(wipe<0.999){
+      g.beginPath();g.rect(-540,-540,1080*wipe,1080);g.clip()
+    }
+    const st=styles[c.style]||styles.plain
+    const [,bg,color]=st
+    const logo=logos.get(c.upper)
+    const revealCap=typeof c.revealCount==='number'&&c.revealCount>0?c.revealCount:999
+    // Before word onset of a newly revealed step, hold at previous step count (ZERO early spoiler!)
+    const effectiveReveal=c.stepJustRevealed&&!stepReady?Math.max(1,revealCap-1):revealCap
+
+    if(c.style==='schoolgrid'){
+      const names=c.upper.split('|')
+      const slot=Math.min(310,900/Math.max(1,names.length))
+      names.forEach((rawName,i)=>{
+        const [name,subTag]=rawName.split('^')
+        let x=(i-(names.length-1)/2)*slot,im=logos.get(name),r=Math.min(82,slot*.32)
+        g.save()
+        if(im)drawCrest(im,x,-18,r)
+        line(name,x,im?96:0,Math.min(c.us,44),'school','#FFFFFF',null,'',slot-12)
+        if(subTag)line(subTag,x,im?144:52,30,'upper',gold,null,'',slot-12)
+        g.restore()
+      })
+    }else if(c.style==='compare'){
+      // FRAMELESS dual-crest or dual-concept comparison (ZERO dark opaque box! Matching 锐哥 00:44 & 曾老师 01:54!)
+      const items=c.upper.split('|').slice(0,2)
+      const parsedItems=items.map(it=>it.split('^').map(s=>s.trim()))
+      const hasCrests=parsedItems.some(([name])=>Boolean(logos.get(name)))
+      const secondDelay=(c.second!==undefined)?Math.max(0.08,c.second-(c.delay||0)):0.22
+      const showSecond=effectiveReveal>=2&&(c.cardContinued||c.motion==='still'||c.stepJustRevealed||a>=secondDelay)
+
+      if(hasCrests){
+        for(let i=0;i<parsedItems.length;i++){
+          if(i===1&&!showSecond)continue
+          const [name,desc,num]=parsedItems[i], im=logos.get(name)
+          const x=i?235:-235
+          g.save()
+          if(i===1&&(c.stepJustRevealed||(c.motion!=='still'&&!c.cardContinued))){
+            const step=c.stepJustRevealed&&stepReady?stepEase:Math.min(1,Math.max(0,(a-secondDelay)/0.22))
+            g.globalAlpha*=step
+            g.translate((1-step)*32,0)
+          }
+          if(im)drawCrest(im,x,-52,78)
+          line(name,x,im?58:-24,Math.min(c.us,46),'school','#FFFFFF',null,'',400)
+          if(desc)line(desc,x,im?108:30,32,'upper',gold,null,'',390)
+          if(num){
+            // Crisp pure white pill tag underneath
+            g.save()
+            const tf='900 28px '+fontStack('upper')
+            g.font=tf
+            const tw=Math.min(360,g.measureText(num).width+36)
+            roundRect(x-tw/2,(im?134:64),tw,44,10);g.fillStyle='#FFFFFF';g.fill()
+            drawFittedText(num,x,(im?157:87),tw-16,tf,'#0F172A','center')
+            g.restore()
+          }
+          g.restore()
+        }
+        if(parsedItems.length===2&&showSecond){
+          line('VS',0,-52,48,'upper','#FFFFFF',null,'',110)
+        }
+      }else{
+        // Frameless lightweight dual-pill comparison (clean cream-gold + pure white chips, NO dark burgundy/red box!)
+        for(let i=0;i<parsedItems.length;i++){
+          if(i===1&&!showSecond)continue
+          const [badge,head,sub]=parsedItems[i]
+          const x=i?240:-240
+          g.save()
+          if(i===1&&(c.stepJustRevealed||(c.motion!=='still'&&!c.cardContinued))){
+            const step=c.stepJustRevealed&&stepReady?stepEase:Math.min(1,Math.max(0,(a-secondDelay)/0.22))
+            g.globalAlpha*=step
+            g.translate((1-step)*32,0)
+          }
+          const topLabel=(badge||'').replace(/[❌✅✕✓]/g,'').trim()
+          const mainLabel=head||topLabel
+          const chipBg=i===0?'#FFFFFF':gold
+          g.save()
+          const mf='900 38px '+fontStack('upper')
+          g.font=mf
+          const mw=Math.min(430,Math.max(180,g.measureText(mainLabel).width+48))
+          roundRect(x-mw/2,-36,mw,68,14)
+          g.shadowColor='rgba(0,0,0,0.45)';g.shadowBlur=14;g.shadowOffsetY=5
+          g.fillStyle=chipBg;g.fill()
+          g.shadowColor='transparent'
+          drawFittedText(mainLabel,x,-1,mw-24,mf,'#0F172A','center')
+          g.restore()
+          if(sub)line(sub,x,62,32,'caption','#FFFFFF',null,'',420)
+          else if(topLabel&&head)line(topLabel,x,-66,28,'upper',i===0?'#E2E8F0':gold,null,'',400)
+          g.restore()
+        }
+      }
+    }else if(c.style==='flowchart'){
+      // Airy Frosted Glass Step-by-Step Progression (restrained 3-color palette, ZERO thick gold border!)
+      const [head,body]=c.upper.includes('^')?c.upper.split('^'):['核心路径',c.upper]
+      const allSteps=(body||'').split('|').map(s=>s.trim()).filter(Boolean).slice(0,5)
+      const totalSteps=allSteps.length
+      const visCount=Math.max(1,Math.min(totalSteps,effectiveReveal))
+      const visibleSteps=allSteps.slice(0,visCount)
+      const hasProgressiveReveal=typeof c.revealCount==='number'&&c.revealCount>0
+
+      const cardW=isFullPip?940:880
+      const headerH=isFullPip?92:70
+      const activeRowH=isFullPip?124:88
+      const doneRowH=isFullPip?78:60
+      const rowGap=isFullPip?14:10
+      const bottomPad=20
+      const rowHeights=visibleSteps.map((_,i)=>{
+        if(!hasProgressiveReveal)return isFullPip?112:76
+        return i===visCount-1?activeRowH:doneRowH
+      })
+      const bodyH=rowHeights.reduce((sum,h)=>sum+h,0)+Math.max(0,visibleSteps.length-1)*rowGap
+      const cardH=headerH+bodyH+bottomPad
+      const anchorBottomOffset=isFullPip?Math.min(340,cardH/2):Math.min(175,1395-anchorY)
+      const topY=isFullPip?-cardH/2:(anchorBottomOffset-cardH)
+
+      g.save()
+      roundRect(-cardW/2,topY,cardW,cardH,22)
+      g.fillStyle=isFullPip?'rgba(14,20,34,0.88)':'rgba(12,16,24,0.68)';g.fill()
+      g.strokeStyle='rgba(255,255,255,0.18)';g.lineWidth=1.8;g.stroke()
+
+      drawFittedText(head,-cardW/2+30,topY+headerH/2,cardW-170,'900 '+(isFullPip?42:34)+'px '+fontStack('upper'),'#FFFFFF','left')
+      if(totalSteps>1){
+        const cntLabel=visCount+'/'+totalSteps
+        roundRect(cardW/2-104,topY+headerH/2-18,74,36,10)
+        g.fillStyle='rgba(255,255,255,0.12)';g.fill()
+        drawFittedText(cntLabel,cardW/2-67,topY+headerH/2+1,64,'800 24px '+fontStack('upper'),gold,'center')
+      }
+
+      let curY=topY+headerH
+      visibleSteps.forEach((rawStep,i)=>{
+        let [stTitle,stDesc]=rawStep.split(':')
+        stTitle=(stTitle||'').replace(/^步骤\s*\d+\s*[:：]?\s*/,'').trim()
+        stDesc=(stDesc||'').trim()
+        if(!stTitle&&stDesc){stTitle=stDesc;stDesc=''}
+        const rh=rowHeights[i]
+        const cy=curY+rh/2
+        const isCurrent=!hasProgressiveReveal||i===visCount-1
+        const isCompleted=hasProgressiveReveal&&i<visCount-1
+
+        let animP=1
+        if(hasProgressiveReveal&&c.stepJustRevealed&&stepReady&&i===visCount-1){
+          animP=stepEase
+        }else if(!hasProgressiveReveal&&c.motion!=='still'&&!c.cardContinued){
+          animP=Math.min(1,Math.max(0,(a-i*0.14)/0.24))
+        }
+
+        g.save()
+        g.globalAlpha*=animP*(isCompleted?0.68:1)
+        if(animP<1)g.translate((1-animP)*-30,0)
+
+        roundRect(-cardW/2+22,curY,cardW-44,rh,14)
+        if(isCurrent&&hasProgressiveReveal){
+          g.fillStyle='rgba(37,99,235,0.28)';g.fill()
+          g.strokeStyle='rgba(147,197,253,0.65)';g.lineWidth=1.8;g.stroke()
+        }else{
+          g.fillStyle='rgba(255,255,255,0.06)';g.fill()
+        }
+
+        const cx=-cardW/2+62
+        const br=isCurrent?20:16
+        g.fillStyle=isCurrent?gold:'rgba(148,163,184,0.36)'
+        g.beginPath();g.arc(cx,cy,br,0,Math.PI*2);g.fill()
+        g.fillStyle=isCurrent?'#0F172A':'#E2E8F0'
+        g.textAlign='center';g.textBaseline='middle'
+        g.font='900 '+(isCurrent?24:20)+'px '+fontStack('upper')
+        g.fillText(isCompleted?'✓':String(i+1),cx,cy+1)
+
+        const tx=-cardW/2+102
+        const maxTw=cardW-142
+        if(isCurrent&&stDesc){
+          drawFittedText(stTitle,tx,cy-16,maxTw,'900 33px '+fontStack('upper'),gold,'left')
+          drawFittedText(stDesc,tx,cy+18,maxTw,'600 25px '+fontStack('caption'),'#F1F5F9','left')
+        }else{
+          drawFittedText(stTitle,tx,cy,maxTw,(isCurrent?'900 ':'700 ')+(isCurrent?33:27)+'px '+fontStack(isCurrent?'upper':'caption'),isCurrent?gold:'#E2E8F0','left')
+        }
+        g.restore()
+        curY+=rh+rowGap
+      })
+      g.restore()
+    }else if(c.style==='bars'){
+      const [headerPart,restPart]=c.upper.includes('^')?c.upper.split('^'):['核心维度对比',c.upper]
+      const allRows=(restPart||'').split('|').map(s=>s.trim()).filter(Boolean).slice(0,5)
+      const visCount=Math.max(1,Math.min(allRows.length,effectiveReveal))
+      const rows=allRows.slice(0,visCount)
+      const hasProg=typeof c.revealCount==='number'&&c.revealCount>0
+      const cardW=isFullPip?940:880
+      const rowH=isFullPip?98:72
+      const cardH=96+rows.length*rowH
+      const anchorBottomOffset=isFullPip?cardH/2:Math.min(175,1395-anchorY)
+      const topY=isFullPip?-cardH/2:(anchorBottomOffset-cardH)
+      g.save()
+      roundRect(-cardW/2,topY,cardW,cardH,22)
+      g.fillStyle=isFullPip?'rgba(14,20,34,0.88)':'rgba(12,16,24,0.68)';g.fill()
+      g.strokeStyle='rgba(255,255,255,0.18)';g.lineWidth=1.8;g.stroke()
+      drawFittedText(headerPart,0,topY+44,cardW-80,'900 '+(isFullPip?42:36)+'px '+fontStack('upper'),'#FFFFFF','center')
+      rows.forEach((rawRow,i)=>{
+        const [lbl,pctRaw,note]=rawRow.split(':')
+        const pct=Math.max(12,Math.min(100,Number(pctRaw)||80))
+        const ry=topY+104+i*rowH
+        let barP=1
+        if(hasProg&&c.stepJustRevealed&&stepReady&&i===visCount-1)barP=stepEase
+        else if(!hasProg&&c.motion!=='still'&&!c.cardContinued)barP=Math.min(1,Math.max(0,(a-i*0.09)/0.34))
+        drawFittedText((lbl||'').trim(),-cardW/2+34,ry,225,'800 '+(isFullPip?34:30)+'px '+fontStack('caption'),'#FFFFFF','left')
+        const barX=-cardW/2+275,barW=415,barH=isFullPip?28:24
+        roundRect(barX,ry-barH/2,barW,barH,12);g.fillStyle='rgba(255,255,255,0.13)';g.fill()
+        const fillW=Math.max(24,barW*(pct/100)*barP)
+        const grad=g.createLinearGradient(barX,0,barX+barW,0)
+        grad.addColorStop(0,'#2563EB');grad.addColorStop(1,'#60A5FA')
+        roundRect(barX,ry-barH/2,fillW,barH,12);g.fillStyle=grad;g.fill()
+        drawFittedText(note?note.trim():(pct+'%'),cardW/2-34,ry,160,'900 '+(isFullPip?32:28)+'px '+fontStack('upper'),gold,'right')
+      })
+      g.restore()
+    }else if(c.style==='specs'){
+      // FRAMELESS Floating Pill Chips (matching 曾老师深大!) OR Airy Frosted Key-Value List
+      const [head,body]=c.upper.includes('^')?c.upper.split('^'):['',c.upper]
+      const rawRows=(body||'').split('|').map(s=>s.trim()).filter(Boolean).slice(0,8)
+      const parsedRows=rawRows.map((r,idx)=>{
+        const starPrefix=r.startsWith('*')||r.startsWith('✦')
+        const clean=r.replace(/^[*✦]\s*/,'')
+        const colonIdx=clean.indexOf(':')
+        const k=colonIdx>=0?clean.slice(0,colonIdx).trim():clean.trim()
+        const val=colonIdx>=0?clean.slice(colonIdx+1).trim():''
+        const isStar=starPrefix||val==='核心'||val==='重点'||val==='主角'||val==='也要'
+        return {k,val,isStar,idx}
+      })
+      const isPillMatrix=parsedRows.length>=2&&parsedRows.every(r=>r.k.length<=9&&r.val.length<=4)
+      const visCount=Math.max(1,Math.min(parsedRows.length,effectiveReveal))
+      const rows=parsedRows.slice(0,visCount)
+      const hasProg=typeof c.revealCount==='number'&&c.revealCount>0
+
+      if(isPillMatrix){
+        // FRAMELESS floating cream-gold & pure-white chips (NO dark enclosing rectangle box!)
+        const maxRowW=920, pillH=64, gapX=18, gapY=16
+        const pillFont='900 36px '+fontStack('upper')
+        g.save();g.font=pillFont
+        const placedLines=[]
+        let curLine=[], curW=0
+        rows.forEach((item,i)=>{
+          const label=item.k
+          const pw=Math.min(maxRowW,Math.max(120,g.measureText(label).width+52))
+          if(curLine.length>0&&curW+gapX+pw>maxRowW){
+            placedLines.push({items:curLine,totalW:curW})
+            curLine=[];curW=0
+          }
+          curLine.push({label,pw,isStar:item.isStar,i})
+          curW+=(curLine.length>1?gapX:0)+pw
+        })
+        if(curLine.length)placedLines.push({items:curLine,totalW:curW})
+        g.restore()
+
+        const totalH=placedLines.length*pillH+Math.max(0,placedLines.length-1)*gapY
+        const startY=-totalH/2+(head?18:0)
+        if(head){
+          line(head,0,startY-46,36,'upper','#FFFFFF',null,'',860)
+        }
+        placedLines.forEach((ln,li)=>{
+          let px=-ln.totalW/2
+          const py=startY+li*(pillH+gapY)
+          ln.items.forEach((pl)=>{
+            let animP=1
+            if(hasProg&&c.stepJustRevealed&&stepReady&&pl.i===visCount-1)animP=stepEase
+            else if(!hasProg&&c.motion!=='still'&&!c.cardContinued)animP=Math.min(1,Math.max(0,(a-pl.i*0.07)/0.22))
+            g.save()
+            g.globalAlpha*=animP
+            if(animP<1){
+              g.translate(px+pl.pw/2,py+pillH/2)
+              const sc=0.90+0.10*animP
+              g.scale(sc,sc)
+              g.translate(-(px+pl.pw/2),-(py+pillH/2))
+            }
+            roundRect(px,py,pl.pw,pillH,12)
+            g.shadowColor='rgba(0,0,0,0.45)';g.shadowBlur=12;g.shadowOffsetY=4
+            g.fillStyle=pl.isStar?'#FFFFFF':gold
+            g.fill()
+            g.shadowColor='transparent'
+            if(pl.isStar){
+              g.strokeStyle=gold;g.lineWidth=3;g.stroke()
+            }
+            drawFittedText(pl.label,px+pl.pw/2,py+pillH/2+1,pl.pw-24,pillFont,'#0F172A','center')
+            g.restore()
+            px+=pl.pw+gapX
+          })
+        })
+      }else{
+        // Airy lightweight translucent key-value rows (NO heavy yellow frame!)
+        const cardW=isFullPip?940:880
+        const rowH=isFullPip?108:80
+        const gap=10
+        const headerH=isFullPip?88:68
+        const cardH=headerH+rows.length*rowH+Math.max(0,rows.length-1)*gap+20
+        const anchorBottomOffset=isFullPip?cardH/2:Math.min(175,1395-anchorY)
+        const topY=isFullPip?-cardH/2:(anchorBottomOffset-cardH)
+        g.save()
+        roundRect(-cardW/2,topY,cardW,cardH,22)
+        g.fillStyle=isFullPip?'rgba(14,20,34,0.88)':'rgba(12,16,24,0.68)';g.fill()
+        g.strokeStyle='rgba(255,255,255,0.18)';g.lineWidth=1.8;g.stroke()
+        drawFittedText(head,-cardW/2+30,topY+headerH/2,cardW-60,'900 '+(isFullPip?40:34)+'px '+fontStack('upper'),'#FFFFFF','left')
+        rows.forEach((r,i)=>{
+          const ry=topY+headerH+i*(rowH+gap)
+          let rp=1
+          if(hasProg&&c.stepJustRevealed&&stepReady&&i===visCount-1)rp=stepEase
+          else if(!hasProg&&c.motion!=='still'&&!c.cardContinued)rp=Math.min(1,Math.max(0,(a-i*0.10)/0.24))
+          g.save();g.globalAlpha*=rp;if(rp<1)g.translate((1-rp)*-24,0)
+          roundRect(-cardW/2+22,ry,cardW-44,rowH,14)
+          g.fillStyle='rgba(255,255,255,0.07)';g.fill()
+          roundRect(-cardW/2+22,ry+12,6,rowH-24,3)
+          g.fillStyle=gold;g.fill()
+          if(r.val){
+            drawFittedText(r.k,-cardW/2+44,ry+rowH*0.33,cardW-88,'900 '+(isFullPip?33:29)+'px '+fontStack('upper'),gold,'left')
+            drawWrappedBlock(r.val,-cardW/2+44,ry+rowH*0.70,cardW-88,30,'600 '+(isFullPip?28:25)+'px '+fontStack('caption'),'#F8FAFC',2,'left')
+          }else{
+            drawWrappedBlock(r.k,-cardW/2+44,ry+rowH/2,cardW-88,34,'800 '+(isFullPip?34:30)+'px '+fontStack('upper'),'#F8FAFC',2,'left')
+          }
+          g.restore()
+        })
+        g.restore()
+      }
+    }else if(c.style==='summary'){
+      // Restrained Full-Screen Summary + Rounded Gold PiP-Safe Layout (calm 3-color palette, ZERO truncation!)
+      const [head,body]=c.upper.includes('^')?c.upper.split('^'):['核心结论总结',c.upper]
+      const allPts=(body||'').split('|').map(s=>s.trim()).filter(Boolean).slice(0,5)
+      const visCount=Math.max(1,Math.min(allPts.length,effectiveReveal))
+      const pts=allPts.slice(0,visCount)
+      const hasProg=typeof c.revealCount==='number'&&c.revealCount>0
+
+      if(isFullPip){
+        const leftX=-490
+        const fullW=980
+        const topY=458-anchorY
+        g.save()
+        roundRect(leftX,topY,300,48,24)
+        g.fillStyle='rgba(37,99,235,0.28)';g.fill()
+        g.strokeStyle='rgba(147,197,253,0.55)';g.lineWidth=1.8;g.stroke()
+        drawFittedText('核心结论 · 建议收藏',leftX+150,topY+25,270,'900 26px '+fontStack('upper'),'#E0F2FE','center')
+
+        drawFittedText(head,leftX,topY+106,fullW,'900 56px '+fontStack('upper'),'#FFFFFF','left')
+
+        let curY=topY+172
+        const pipCorner=c.pipCorner||'bottom-right'
+        const availH=Math.max(460,1405-(anchorY+curY))
+        const gap=20
+        const cardH=Math.min(176,Math.max(122,Math.floor((availH-(allPts.length-1)*gap)/Math.max(1,allPts.length))))
+
+        pts.forEach((rawPt,i)=>{
+          const colonIdx=rawPt.search(/[:：]/)
+          let ptTitle='', ptSub=''
+          if(colonIdx>0&&colonIdx<=14){
+            ptTitle=rawPt.slice(0,colonIdx).replace(/^[0-9①②③④⑤.\s]+/,'').trim()
+            ptSub=rawPt.slice(colonIdx+1).trim()
+          }else{
+            ptTitle=rawPt.replace(/^[0-9①②③④⑤.\s]+/,'').trim()
+          }
+          const numTag=String(i+1).padStart(2,'0')
+          const absBottom=anchorY+curY+cardH
+          const absTop=anchorY+curY
+          const overlapsBottomPip=pipCorner==='bottom-right'&&absBottom>=1120
+          const overlapsTopPip=pipCorner==='top-right'&&absTop<=730
+          const rowW=(overlapsBottomPip||overlapsTopPip)?686:fullW
+
+          let rp=1
+          if(hasProg&&c.stepJustRevealed&&stepReady&&i===visCount-1)rp=stepEase
+          else if(!hasProg&&c.motion!=='still'&&!c.cardContinued)rp=Math.min(1,Math.max(0,(a-i*0.12)/0.24))
+
+          g.save()
+          g.globalAlpha*=rp
+          if(rp<1)g.translate((1-rp)*-30,0)
+
+          roundRect(leftX,curY,rowW,cardH,20)
+          g.fillStyle='rgba(255,255,255,0.075)';g.fill()
+          g.strokeStyle='rgba(255,255,255,0.12)';g.lineWidth=1.8;g.stroke()
+
+          roundRect(leftX,curY+16,8,cardH-32,4)
+          g.fillStyle=i===0?gold:'#60A5FA';g.fill()
+
+          const textX=leftX+34
+          const textMaxW=rowW-60
+          if(ptSub){
+            drawFittedText(numTag+'  '+ptTitle,textX,curY+cardH*0.33,textMaxW,'900 38px '+fontStack('upper'),gold,'left')
+            drawWrappedBlock(ptSub,textX,curY+cardH*0.70,textMaxW,38,'600 32px '+fontStack('caption'),'#F1F5F9',2,'left')
+          }else{
+            drawFittedText(numTag,textX,curY+cardH*0.28,80,'900 30px '+fontStack('upper'),gold,'left')
+            drawWrappedBlock(ptTitle,textX,curY+cardH*0.64,textMaxW,42,'800 36px '+fontStack('caption'),'#F8FAFC',2,'left')
+          }
+          g.restore()
+          curY+=cardH+gap
+        })
+        g.restore()
+      }else{
+        const cardW=880
+        const rowH=80
+        const gap=10
+        const headerH=72
+        const cardH=headerH+pts.length*rowH+Math.max(0,pts.length-1)*gap+20
+        const anchorBottomOffset=Math.min(175,1395-anchorY)
+        const topY=anchorBottomOffset-cardH
+        g.save()
+        roundRect(-cardW/2,topY,cardW,cardH,22)
+        g.fillStyle='rgba(12,16,24,0.72)';g.fill()
+        g.strokeStyle='rgba(255,255,255,0.18)';g.lineWidth=1.8;g.stroke()
+        drawFittedText(head,-cardW/2+30,topY+headerH/2,cardW-60,'900 35px '+fontStack('upper'),'#FFFFFF','left')
+        pts.forEach((rawPt,i)=>{
+          const colonIdx=rawPt.search(/[:：]/)
+          let ptTitle='', ptSub=''
+          if(colonIdx>0&&colonIdx<=14){
+            ptTitle=rawPt.slice(0,colonIdx).replace(/^[0-9①②③④⑤.\s]+/,'').trim()
+            ptSub=rawPt.slice(colonIdx+1).trim()
+          }else{
+            ptTitle=rawPt.replace(/^[0-9①②③④⑤.\s]+/,'').trim()
+          }
+          const ry=topY+headerH+i*(rowH+gap)
+          let rp=1
+          if(hasProg&&c.stepJustRevealed&&stepReady&&i===visCount-1)rp=stepEase
+          else if(!hasProg&&c.motion!=='still'&&!c.cardContinued)rp=Math.min(1,Math.max(0,(a-i*0.12)/0.24))
+          g.save();g.globalAlpha*=rp;if(rp<1)g.translate((1-rp)*-24,0)
+          roundRect(-cardW/2+22,ry,cardW-44,rowH,14)
+          g.fillStyle='rgba(255,255,255,0.07)';g.fill()
+          roundRect(-cardW/2+22,ry+12,6,rowH-24,3)
+          g.fillStyle=gold;g.fill()
+          const numTag=String(i+1).padStart(2,'0')
+          if(ptSub){
+            drawFittedText(numTag+' '+ptTitle,-cardW/2+44,ry+rowH*0.33,cardW-88,'900 30px '+fontStack('upper'),gold,'left')
+            drawWrappedBlock(ptSub,-cardW/2+44,ry+rowH*0.70,cardW-88,28,'600 26px '+fontStack('caption'),'#F1F5F9',2,'left')
+          }else{
+            drawWrappedBlock(numTag+'  '+ptTitle,-cardW/2+44,ry+rowH/2,cardW-88,32,'800 30px '+fontStack('caption'),'#F8FAFC',2,'left')
+          }
+          g.restore()
+        })
+        g.restore()
+      }
+    }else if(c.style==='group'){
+      // 曾老师同款: Horizontal progressive accumulating cream-gold chips (ZERO outer box! e.g. [腾讯] -> [腾讯][华为] -> [腾讯][华为][比亚迪])
+      const allItems=c.upper.split('|').map(s=>s.trim()).filter(Boolean).slice(0,6)
+      const visCount=Math.max(1,Math.min(allItems.length,effectiveReveal))
+      const items=allItems.slice(0,visCount)
+      const hasProg=typeof c.revealCount==='number'&&c.revealCount>0
+      const maxRowW=920, pillH=64, gapX=18, gapY=16
+      const pillFont='900 '+(items.length<=3?40:34)+'px '+fontStack('upper')
+      g.save();g.font=pillFont
+      const placedLines=[]
+      let curLine=[], curW=0
+      items.forEach((raw,i)=>{
+        const isStar=raw.startsWith('*')||raw.startsWith('✦')
+        const label=raw.replace(/^[*✦]\s*/,'').trim()
+        const pw=Math.min(maxRowW,Math.max(124,g.measureText(label).width+52))
+        if(curLine.length>0&&curW+gapX+pw>maxRowW){
+          placedLines.push({items:curLine,totalW:curW})
+          curLine=[];curW=0
+        }
+        curLine.push({label,pw,isStar,i})
+        curW+=(curLine.length>1?gapX:0)+pw
+      })
+      if(curLine.length)placedLines.push({items:curLine,totalW:curW})
+      g.restore()
+
+      const totalH=placedLines.length*pillH+Math.max(0,placedLines.length-1)*gapY
+      const startY=-totalH/2
+      placedLines.forEach((ln,li)=>{
+        let px=-ln.totalW/2
+        const py=startY+li*(pillH+gapY)
+        ln.items.forEach((pl)=>{
+          let rp=1
+          if(hasProg&&c.stepJustRevealed&&stepReady&&pl.i===visCount-1)rp=stepEase
+          else if(!hasProg&&c.motion!=='still'&&!c.cardContinued)rp=Math.min(1,Math.max(0,(a-pl.i*0.10)/0.20))
+          g.save()
+          g.globalAlpha*=rp
+          if(rp<1){
+            g.translate(px+pl.pw/2,py+pillH/2)
+            g.scale(0.9+0.1*rp,0.9+0.1*rp)
+            g.translate(-(px+pl.pw/2),-(py+pillH/2))
+          }
+          roundRect(px,py,pl.pw,pillH,12)
+          g.shadowColor='rgba(0,0,0,0.45)';g.shadowBlur=12;g.shadowOffsetY=4
+          g.fillStyle=pl.isStar?'#FFFFFF':gold
+          g.fill()
+          g.shadowColor='transparent'
+          drawFittedText(pl.label,px+pl.pw/2,py+pillH/2+1,pl.pw-24,pillFont,'#0F172A','center')
+          g.restore()
+          px+=pl.pw+gapX
+        })
+      })
+    }else if(c.style==='school'){
+      // 曾老师深大同款: Frameless Circular Crest + Pale-Gold School Name + Crisp Pure-White Data Chips ("北京科技大学^620分|保研率 40%")
+      const [rawSchool,rawTags]=c.upper.includes('^')?c.upper.split('^'):[c.upper,'']
+      const schoolName=(rawSchool||'').trim()
+      const tags=(rawTags||'').split('|').map(s=>s.trim()).filter(Boolean).slice(0,2)
+      const sLogo=logos.get(schoolName)||logo
+      if(sLogo){
+        drawCrest(sLogo,-235,0,104)
+        if(tags.length){
+          drawFittedText(schoolName,-96,tags.length===2?-56:-34,570,'900 50px '+fontStack('school'),gold,'left')
+          tags.forEach((tg,ti)=>{
+            const tf='900 38px '+fontStack('upper')
+            g.save();g.font=tf
+            const tw=Math.min(540,Math.max(140,g.measureText(tg).width+44))
+            const ty=(tags.length===2?-4:12)+ti*66
+            roundRect(-96,ty,tw,54,10)
+            g.shadowColor='rgba(0,0,0,0.42)';g.shadowBlur=10;g.shadowOffsetY=4
+            g.fillStyle='#FFFFFF';g.fill()
+            g.shadowColor='transparent'
+            drawFittedText(tg,-96+tw/2,ty+28,tw-20,tf,'#0F172A','center')
+            g.restore()
+          })
+        }else{
+          line(schoolName,145,0,Math.min(c.us,62),'school',gold,null,'',596)
+        }
+      }else{
+        line(schoolName,0,tags.length?-34:0,Math.min(c.us,62),'school',gold,null,'',820)
+        if(tags.length){
+          const joined=tags.join('  ·  ')
+          line(joined,0,34,40,'upper','#0F172A','#FFFFFF','',760)
+        }
+      }
+    }else if(c.style==='pair'){
+      const [l,r]=c.upper.split('|')
+      const lLogo=logos.get(l), rLogo=logos.get(r)
+      const secondDelay=(c.second!==undefined)?Math.max(0.08,c.second-(c.delay||0)):0.24
+      if(lLogo)drawCrest(lLogo,-240,-68,78)
+      line(l,-240,lLogo?44:0,Math.min(c.us,48),'school',lLogo?'#FFFFFF':color,null,'',395)
+      if(a>=secondDelay||c.motion==='still'||c.cardContinued){
+        const p2=(c.motion==='still'||c.cardContinued)?1:Math.min(1,Math.max(0,(a-secondDelay)/.18))
+        g.save();g.globalAlpha*=p2
+        if(rLogo)drawCrest(rLogo,240,-68,78)
+        line(r,240,rLogo?44:0,Math.min(c.us,48),'school',rLogo?'#FFFFFF':color,null,'',395)
+        g.restore()
+      }
+    }else line(c.upper,0,0,c.us,c.style==='school'?'school':'upper',color,bg)
+    g.restore()
+  }
+  if(c.caption&&c.caption.length>19){
+    const mid=Math.ceil(c.caption.length/2)
+    line(c.caption.slice(0,mid),c.x,c.y-24,47,'caption','white',null,c.highlight)
+    line(c.caption.slice(mid),c.x,c.y+33,47,'caption','white',null,c.highlight)
+  }else if(c.caption)line(c.caption,c.x,c.y,c.size,'caption','white',null,c.highlight)
+}
+function exportsAt(t){
+  draw(t);return cv.toDataURL('image/png').split(',')[1]
+}
+async function init(){
+  d=await (await fetch('project.json')).json()
+  for(let [k,f] of Object.entries(d.fonts||{})){
+    try{let ff=new FontFace(k,'url('+f+')');document.fonts.add(await ff.load())}catch(e){}
+  }
+  for(let [k,f] of Object.entries(d.logos||{})){
+    try{let im=new Image();im.src=f;await im.decode();logos.set(k,im)}catch(e){}
+  }
+  if($('bar'))$('bar').max=d.duration
+  function tick(){let t=v&&v.ended?d.duration:(v?v.currentTime:0);draw(t);if($('bar'))$('bar').value=t;if($('clock'))$('clock').textContent=t.toFixed(2)+' s'}
+  if(v)v.onseeked=v.onended=tick
+  function loop(){if(v&&!v.paused)tick();requestAnimationFrame(loop)}
+  tick();if(!location.search)loop()
+  window.ready=true
+}
+init().catch(e=>{if($('msg'))$('msg').textContent=String(e);console.error(e)})

@@ -36,6 +36,22 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Bundle static ffmpeg/ffprobe for macOS arm64
+        run: |
+          set -euo pipefail
+          mkdir -p vendor/ffmpeg-bin
+          if curl -fsSL --retry 3 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" -o /tmp/ffmpeg.zip && \
+             curl -fsSL --retry 3 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip" -o /tmp/ffprobe.zip; then
+            unzip -qo /tmp/ffmpeg.zip -d vendor/ffmpeg-bin
+            unzip -qo /tmp/ffprobe.zip -d vendor/ffmpeg-bin
+          else
+            npm install --no-save ffmpeg-static ffprobe-static
+            cp "$(node -p 'require("ffmpeg-static")')" vendor/ffmpeg-bin/ffmpeg
+            cp "$(node -p 'require("ffprobe-static").path')" vendor/ffmpeg-bin/ffprobe
+          fi
+          chmod +x vendor/ffmpeg-bin/ffmpeg vendor/ffmpeg-bin/ffprobe
+          vendor/ffmpeg-bin/ffmpeg -version | head -n 2
+          vendor/ffmpeg-bin/ffprobe -version | head -n 2
       - name: Build arm64 DMG
         run: |
           set -euo pipefail
@@ -89,6 +105,22 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Bundle static ffmpeg/ffprobe for macOS x64
+        run: |
+          set -euo pipefail
+          mkdir -p vendor/ffmpeg-bin
+          if curl -fsSL --retry 3 "https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip" -o /tmp/ffmpeg.zip && \
+             curl -fsSL --retry 3 "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip" -o /tmp/ffprobe.zip; then
+            unzip -qo /tmp/ffmpeg.zip -d vendor/ffmpeg-bin
+            unzip -qo /tmp/ffprobe.zip -d vendor/ffmpeg-bin
+          else
+            npm install --no-save ffmpeg-static ffprobe-static
+            cp "$(node -p 'require("ffmpeg-static")')" vendor/ffmpeg-bin/ffmpeg
+            cp "$(node -p 'require("ffprobe-static").path')" vendor/ffmpeg-bin/ffprobe
+          fi
+          chmod +x vendor/ffmpeg-bin/ffmpeg vendor/ffmpeg-bin/ffprobe
+          vendor/ffmpeg-bin/ffmpeg -version | head -n 2
+          vendor/ffmpeg-bin/ffprobe -version | head -n 2
       - name: Build x64 DMG
         run: |
           set -euo pipefail
@@ -139,6 +171,42 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Bundle static ffmpeg/ffprobe for Windows x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'vendor\ffmpeg-bin' | Out-Null
+          $zipPath = Join-Path $env:RUNNER_TEMP 'ffmpeg-win64.zip'
+          $extDir = Join-Path $env:RUNNER_TEMP 'ffmpeg-win64-ext'
+          $downloaded = $false
+          foreach ($url in @(
+            'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip',
+            'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+          )) {
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing -TimeoutSec 180
+              $downloaded = $true
+              break
+            } catch {
+              Write-Warning "Failed to download from $url : $_"
+            }
+          }
+          if ($downloaded) {
+            Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
+            $ff = Get-ChildItem -Path $extDir -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
+            $fp = Get-ChildItem -Path $extDir -Recurse -Filter 'ffprobe.exe' | Select-Object -First 1
+            if (-not $ff -or -not $fp) { throw 'ffmpeg.exe/ffprobe.exe not found inside zip' }
+            Copy-Item $ff.FullName 'vendor\ffmpeg-bin\ffmpeg.exe' -Force
+            Copy-Item $fp.FullName 'vendor\ffmpeg-bin\ffprobe.exe' -Force
+          } else {
+            npm.cmd install --no-save ffmpeg-static ffprobe-static
+            $ff = (node -p 'require("ffmpeg-static")').Trim()
+            $fp = (node -p 'require("ffprobe-static").path').Trim()
+            Copy-Item $ff 'vendor\ffmpeg-bin\ffmpeg.exe' -Force
+            Copy-Item $fp 'vendor\ffmpeg-bin\ffprobe.exe' -Force
+          }
+          & 'vendor\ffmpeg-bin\ffmpeg.exe' -version | Select-Object -First 2
+          & 'vendor\ffmpeg-bin\ffprobe.exe' -version | Select-Object -First 2
       - name: Install dependencies and build Windows installer
         shell: pwsh
         run: |
@@ -208,11 +276,16 @@ jobs:
             (cd "$dir" && sha256sum -c SHA256SUMS.txt)
           done
           cat > release-notes.md <<'EOF'
+          ### v0.3.0 组内超级聚合工作台（全三端开箱即用）
+          - **一站式全链路闭环**：飞书回放自动读取 → AI 文字选稿 → 后台自动出片与实景美颜双封面（对标丝滑无框＋多校大局观侧边常驻锚点）→ 审阅一站式精修（左右分栏、画面拖字、逐字稿划词删字防跳帧、画框自然语言打码、美颜底表直通正片与封面、6 秒重出）→ 五平台自动定时发布与排期回标。
+          - **Windows 同事零配置开箱**：内置跨平台静态 `ffmpeg/ffprobe`、自动适配系统自带 Microsoft Edge、内置 Windows 离线封面人像美颜抠图与白描边，以及 3 档按老师记忆的直播间机位构图。
+
+          ---
           - **Windows（64 位）**：下载 `win-x64.exe` 安装程序（如遇蓝色安全提示，点「更多信息 → 仍要运行」）。
           - **Mac Apple 芯片（M1/M2/M3/M4）**：下载 `mac-arm64.dmg`，打开后将「直播切片工作台」拖入「应用程序」覆盖旧版。
           - **Mac Intel 芯片**：下载 `mac-x64.dmg`，打开后将「直播切片工作台」拖入「应用程序」覆盖旧版。
 
-          注：若从旧版「直播切片工作台社区版」升级，首次启动会自动无损迁移原有数据库和配置。Mac 安装包未做 Apple Developer ID 公证，首次打开如遇拦截请右键点「打开」。
+          注：若从旧版升级，原有数据库与配置会自动保留。Mac 安装包未做 Apple Developer ID 公证，首次打开如遇拦截请右键点「打开」。
           EOF
           releases="repos/$GITHUB_REPOSITORY/releases"
           release_id="$(gh api --paginate "$releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .id")"

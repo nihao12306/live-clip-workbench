@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { blockText, FormattedTextExporter, planCut } from '../src/main/text-feishu-format';
+import { blockText, FormattedTextExporter, formattedCut, planCut } from '../src/main/text-feishu-format';
 import type { FeishuDocumentBlock, FeishuTextBlock } from '../src/main/feishu-drive';
 import type { TextClip, TextJob } from '../src/shared/text-selection';
 
@@ -139,5 +139,58 @@ describe('formatted Feishu delivery', () => {
     expect(allText).not.toContain('【当前有效定稿】');
     expect(allText).not.toContain('[播放 #');
     expect(allText).not.toContain('"event_id"');
+  });
+
+  it('splits a unit in Feishu output when a moved sentence is inserted between two split segments', () => {
+    const job: TextJob = {
+      id: 'job_split',
+      url: 'https://tingwu.aliyun.com/doc/transcripts/split-test',
+      createdAt: '2026-12-20T08:00:00Z',
+      status: 'ready',
+      message: '',
+      clips: [],
+    };
+    const clip: TextClip = {
+      id: 'clip_split',
+      title: '拆段中间插句测试',
+      name: '拆段测试',
+      topicValue: '',
+      completeness: '',
+      titles: [],
+      hooks: [],
+      notes: [],
+      repeatHook: false,
+      hook: { id: 'S1', ranges: [[0, 6]] },
+      body: [
+        { id: 'S2', ranges: [[0, 6]] },
+        { id: 'S3', ranges: [[0, 4]] },
+        { id: 'S2', ranges: [[6, 12]] },
+      ],
+      units: [
+        { id: 'S1', text: '先说结论。', startMs: 0, endMs: 2000 },
+        { id: 'S2', text: '前半句说完。后半句紧跟。', startMs: 2000, endMs: 6000 },
+        { id: 'S3', text: '插进来。', startMs: 6000, endMs: 8000 },
+      ],
+    };
+    const blocks = formattedCut(job, clip, 1);
+    // Block index 4 corresponds to S2 (after heading, url, timestamp, S1)
+    const s2Block = blocks[4];
+    expect(s2Block.block_type).toBe(2);
+    expect(blockText(s2Block)).toBe('前半句说完。\n插进来。\n后半句紧跟。');
+    const insertedRun = s2Block.block_type === 2
+      ? s2Block.text.elements.find(el => el.text_run.content === '插进来。')
+      : undefined;
+    expect(insertedRun?.text_run.text_element_style?.background_color).toBe(3);
+
+    // Leading moved sentence should not introduce a blank leading newline
+    const leadingClip: TextClip = {
+      ...clip,
+      body: [
+        { id: 'S3', ranges: [[0, 4]] },
+        { id: 'S2', ranges: [[0, 12]] },
+      ],
+    };
+    const leadingBlocks = formattedCut(job, leadingClip, 2);
+    expect(blockText(leadingBlocks[3])).toBe('插进来。\n先说结论。');
   });
 });
