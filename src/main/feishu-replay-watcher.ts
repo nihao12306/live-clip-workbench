@@ -248,6 +248,19 @@ export function extractReplayEntriesFromRecords(
   const entries: ExtractedReplayEntry[] = [];
   const seenUrls = new Set<string>();
 
+  // Detect the table's status column name across ALL rows so rows with an empty status cell
+  // (omitted by Feishu Bitable API) still inherit `statusFieldName` and get marked "切片中，勿删"!
+  let tableStatusFieldName: string | undefined;
+  for (const record of records) {
+    for (const fieldName of Object.keys(record.fields ?? {})) {
+      if (/切片状态|状态/i.test(fieldName)) {
+        tableStatusFieldName = fieldName;
+        break;
+      }
+    }
+    if (tableStatusFieldName) break;
+  }
+
   records.forEach((record, index) => {
     const fields = record.fields ?? {};
     const urls = extractSupportedReplayUrls(fields);
@@ -303,6 +316,9 @@ export function extractReplayEntriesFromRecords(
       options.sourceTeacher?.trim() ||
       rowTeacher ||
       inferTeacherFromText(options.sourceName, options.accounts);
+    if (!statusFieldName && tableStatusFieldName) {
+      statusFieldName = tableStatusFieldName;
+    }
 
     const dateLabel = dateMs ? formatShanghaiMonthDay(dateMs) : undefined;
     const rawName = rowTitle
@@ -704,6 +720,9 @@ export class FeishuReplayWatcher {
     let checkedSources = 0;
     let initializedSources = 0;
     let queuedCount = 0;
+    let totalEntriesScanned = 0;
+    let skippedDoneCount = 0;
+    let alreadyInWorkbenchCount = 0;
     const nowIso = new Date().toISOString();
 
     try {
@@ -714,12 +733,17 @@ export class FeishuReplayWatcher {
           const entries = await this.fetchSourceEntries(source, accounts);
           source.lastCheckedAt = nowIso;
           source.lastError = undefined;
+          totalEntriesScanned += entries.length;
 
           const hasStatusColumn = entries.some((e) => Boolean(e.statusFieldName));
           if (hasStatusColumn) {
             // Status-driven table: skip rows marked 已切片/不切片/已删除,
             // and queue any remaining row (待切片/空/切片中) that isn't already in the workbench!
             const skippedEntries = entries.filter((e) => e.skipByStatus);
+            skippedDoneCount += skippedEntries.length;
+            alreadyInWorkbenchCount += entries.filter(
+              (e) => !e.skipByStatus && existingUrls.has(e.url),
+            ).length;
             source.baselineCount = skippedEntries.length;
             source.initialized = true;
             const seenSet = new Set(source.seenUrls);
@@ -810,7 +834,11 @@ export class FeishuReplayWatcher {
       } else if (initializedSources > 0) {
         message = `已完成 ${initializedSources} 张表的首次基线建档（已跳过历史旧回放，此后新增将自动开切）`;
       } else {
-        message = `已检查 ${checkedSources} 张回放表，暂无待切回放`;
+        const detailParts: string[] = [];
+        if (skippedDoneCount > 0) detailParts.push(`${skippedDoneCount} 条已切跳过`);
+        if (alreadyInWorkbenchCount > 0) detailParts.push(`${alreadyInWorkbenchCount} 条已在工作台`);
+        const detail = detailParts.length > 0 ? `（共扫到 ${totalEntriesScanned} 条链接：${detailParts.join("、")}）` : "";
+        message = `已检查 ${checkedSources} 张回放表，暂无待切回放${detail}`;
       }
       if (errors.length > 0 && errors.length < checkedSources) {
         message += `（${errors.length} 张表读取异常）`;

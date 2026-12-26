@@ -204,8 +204,6 @@ export function TextSelectionView({
   const [produceLocalSource, setProduceLocalSource] = useState('');
   const [produceBusy, setProduceBusy] = useState(false);
   const [produceError, setProduceError] = useState('');
-  const [produceTasks, setProduceTasks] = useState<import('../shared/publisher').AutoProductionTaskItem[]>([]);
-  const [produceQueueMinimized, setProduceQueueMinimized] = useState(false);
   const historySectionRef = useRef<HTMLDivElement>(null);
   const linkInputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -226,20 +224,6 @@ export function TextSelectionView({
   const qualityFeedback = saved && savedTopicQuality(saved);
   const dispositionFeedback = saved && savedTopicDisposition(saved);
   const comparison = clip?.initialEdit ? compareTextBody(clip, clip.initialEdit, clip) : undefined;
-
-  useEffect(() => {
-    let active = true;
-    void window.workbench.listAutoProductionTasks?.().then(tasks => {
-      if (active && Array.isArray(tasks)) setProduceTasks(tasks);
-    }).catch(() => {});
-    const unsubscribe = window.workbench.onAutoProductionTasksUpdate?.(tasks => {
-      setProduceTasks(tasks);
-    });
-    return () => {
-      active = false;
-      unsubscribe?.();
-    };
-  }, []);
 
   useEffect(() => {
     setTopicReason('');
@@ -862,6 +846,7 @@ export function TextSelectionView({
               <div className="ts-session-grid">
                 {history.map(item => {
                   const deliveredCount = item.deliveries?.length ?? 0;
+                  const producedCount = item.clips.filter(c => Boolean(c.producedAt)).length;
                   return (
                     <article className="ts-session-card crystal-card" key={item.id}>
                       <button
@@ -878,6 +863,14 @@ export function TextSelectionView({
                         </div>
                         <div className="ts-session-meta">
                           {item.teacher && <span className="ts-teacher-chip">{item.teacher}</span>}
+                          {producedCount > 0 && (
+                            <span
+                              className="ts-exported-chip"
+                              style={{ background: 'rgba(16, 185, 129, 0.16)', color: '#047857' }}
+                            >
+                              已出片 {producedCount}
+                            </span>
+                          )}
                           {deliveredCount > 0 && <span className="ts-exported-chip">已导 {deliveredCount}</span>}
                           <span>{new Date(item.createdAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
                         </div>
@@ -1018,6 +1011,22 @@ export function TextSelectionView({
                       <span className="ts-clip-index">{String(idx + 1).padStart(2, '0')}</span>
                       <span className="ts-clip-title">{item.title || item.name}</span>
                       <span className="ts-clip-dots">
+                        {item.producedAt && (
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 700,
+                              padding: '1px 6px',
+                              borderRadius: 999,
+                              background: 'rgba(16, 185, 129, 0.16)',
+                              color: '#047857',
+                              whiteSpace: 'nowrap',
+                            }}
+                            title="已生成成片"
+                          >
+                            已出片
+                          </span>
+                        )}
                         {deliv?.bitableSynced && <i className="dot green" title="已导出并写入排期表" />}
                         {deliv && !deliv.bitableSynced && <i className="dot amber" title="已导文档，排期表待同步" />}
                         {hasFb && <i className="dot blue" title="已有选题反馈" />}
@@ -2149,7 +2158,6 @@ export function TextSelectionView({
                       subHeadline: produceSubHeadline.trim() || undefined,
                       localSourcePath: produceLocalSource.trim() || undefined,
                     });
-                    setProduceQueueMinimized(false);
                     setProduceHeadline('');
                     setProduceSubHeadline('');
                     setProduceLocalSource('');
@@ -2261,158 +2269,6 @@ export function TextSelectionView({
           </form>
         )}
       </dialog>
-      {/* Floating Non-Blocking Background Production Queue */}
-      {produceTasks.length > 0 && (
-        <aside
-          aria-label="后台出片队列"
-          style={{
-            position: 'fixed',
-            right: 22,
-            bottom: 22,
-            width: produceQueueMinimized ? 236 : 368,
-            maxHeight: '52vh',
-            overflowY: 'auto',
-            zIndex: 60,
-            borderRadius: 18,
-            padding: produceQueueMinimized ? '10px 14px' : '14px 16px',
-            background: 'var(--crystal-surface, rgba(255, 255, 255, 0.92))',
-            backdropFilter: 'blur(24px)',
-            WebkitBackdropFilter: 'blur(24px)',
-            border: '1px solid var(--crystal-border, rgba(148, 163, 184, 0.35))',
-            boxShadow: '0 14px 38px rgba(15, 23, 42, 0.18)',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <strong style={{ fontSize: 13.5 }}>
-              后台出片（{produceTasks.filter(t => t.status === 'running' || t.status === 'queued').length > 0
-                ? `进行中 ${produceTasks.filter(t => t.status === 'running' || t.status === 'queued').length}`
-                : `已完成 ${produceTasks.filter(t => t.status === 'done').length}`}）
-            </strong>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              {!produceQueueMinimized && produceTasks.some(t => t.status === 'done' || t.status === 'failed' || t.status === 'canceled') && (
-                <button
-                  type="button"
-                  className="button ghost small"
-                  style={{ padding: '2px 8px', fontSize: 12 }}
-                  onClick={() => void window.workbench.clearFinishedAutoProductionTasks?.()}
-                >
-                  清空已结束
-                </button>
-              )}
-              <button
-                type="button"
-                className="button ghost small"
-                style={{ padding: '2px 8px', fontSize: 12 }}
-                onClick={() => setProduceQueueMinimized(v => !v)}
-              >
-                {produceQueueMinimized ? '展开' : '收起'}
-              </button>
-            </div>
-          </div>
-          {!produceQueueMinimized && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
-              {produceTasks.map(task => (
-                <div
-                  key={task.id}
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: 12,
-                    background: 'rgba(148, 163, 184, 0.1)',
-                    border: '1px solid rgba(148, 163, 184, 0.18)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 6,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {task.teacher} · {task.title}
-                    </span>
-                    <span style={{ fontSize: 12, opacity: 0.72, whiteSpace: 'nowrap' }}>
-                      {task.status === 'running'
-                        ? `${Math.max(0, Math.min(100, Math.round(task.percent)))}%`
-                        : task.status === 'queued'
-                          ? '排队中'
-                          : task.status === 'done'
-                            ? '已完成'
-                            : task.status === 'canceled'
-                              ? '已取消'
-                              : '失败'}
-                    </span>
-                  </div>
-                  {(task.status === 'running' || task.status === 'queued') && (
-                    <>
-                      <div style={{ fontSize: 12, opacity: 0.78 }}>{task.message}</div>
-                      <div style={{ height: 5, borderRadius: 999, background: 'rgba(148, 163, 184, 0.22)', overflow: 'hidden' }}>
-                        <div
-                          style={{
-                            width: `${Math.max(4, Math.min(100, task.percent))}%`,
-                            height: '100%',
-                            borderRadius: 999,
-                            background: 'linear-gradient(90deg, #2563eb, #3b82f6)',
-                            transition: 'width 0.35s ease',
-                          }}
-                        />
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                        <button
-                          type="button"
-                          className="button ghost small"
-                          style={{ padding: '2px 8px', fontSize: 12 }}
-                          onClick={() => void window.workbench.cancelAutoProductionTask?.(task.id)}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    </>
-                  )}
-                  {task.status === 'done' && task.result && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                        <span style={{ fontSize: 12, color: '#059669' }}>{task.message}</span>
-                        <button
-                          type="button"
-                          className="button secondary small"
-                          style={{ padding: '3px 10px', fontSize: 12 }}
-                          onClick={() => void window.workbench.openPath(task.result!.outputDir)}
-                        >
-                          打开文件夹
-                        </button>
-                      </div>
-                      {task.result.assetUsageSummary && (
-                        <span style={{ fontSize: 11.5, color: '#475569' }}>
-                          素材：{task.result.assetUsageSummary}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  {task.status === 'failed' && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <span style={{ fontSize: 12, color: '#dc2626', wordBreak: 'break-word' }}>{task.error || task.message}</span>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                        <button
-                          type="button"
-                          className="button secondary small"
-                          style={{ padding: '3px 10px', fontSize: 12 }}
-                          onClick={() => {
-                            void window.workbench.enqueueClipAutoProduction?.({
-                              jobId: task.jobId,
-                              clipId: task.clipId,
-                              templateId: task.templateId,
-                            });
-                          }}
-                        >
-                          重试
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </aside>
-      )}
     </section>
   );
 }

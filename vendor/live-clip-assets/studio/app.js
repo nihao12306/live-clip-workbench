@@ -166,7 +166,7 @@ function drawPersistentSidebar(t,c){
   if(!sb||!sb.items||!sb.items.length)return
   if(c&&c.layout==='pip_full')return
   const startCue=d.cues.find(x=>x.id===sb.startCueId)||d.cues[0]
-  const startT=startCue?startCue.start:0
+  const startT=(startCue&&d.cues[0]&&startCue.id===d.cues[0].id)?0:(startCue?startCue.start:0)
   if(t<startT)return
   const introP=Math.min(1,Math.max(0,(t-startT)/0.30))
   const introEase=1-Math.pow(1-introP,3)
@@ -179,8 +179,8 @@ function drawPersistentSidebar(t,c){
   const transP=c?Math.min(1,Math.max(0,(t-c.start)/0.22)):1
   const transEase=1-Math.pow(1-transP,3)
 
-  const items=sb.items.slice(0,6)
-  const x0=26, y0=452, w=296, rowH=64, gap=10
+  const items=sb.items.slice(0,7)
+  const x0=26, y0=452, w=296, rowH=items.length>6?56:64, gap=items.length>6?8:10
   g.save()
   g.globalAlpha*=introEase
   g.translate((1-introEase)*-26,0)
@@ -245,6 +245,115 @@ function drawPersistentSidebar(t,c){
   })
   g.restore()
 }
+function drawTierBoard(t,c){
+  // Chest-level Multi-Row Tiered Ranking Board (sits cleanly above bottom subtitle, supports 12-20+ schools without truncation!)
+  const tb=d&&d.tierBoard
+  if(!tb||!Array.isArray(tb.rows)||!tb.rows.length)return
+  if(c&&c.layout==='pip_full')return
+  const startCue=d.cues.find(x=>x.id===tb.startCueId)||d.cues[0]
+  const startT=(startCue&&d.cues[0]&&startCue.id===d.cues[0].id)?0:(startCue?startCue.start:0)
+  if(t<startT)return
+  const introP=Math.min(1,Math.max(0,(t-startT)/0.28))
+  const introEase=1-Math.pow(1-introP,3)
+
+  const activeIdx=(c&&typeof c.tierActive==='number')?c.tierActive:-1
+  const prevCueIdx=c?d.cues.indexOf(c)-1:-1
+  const prevCue=prevCueIdx>=0?d.cues[prevCueIdx]:null
+  const prevActive=(prevCue&&typeof prevCue.tierActive==='number')?prevCue.tierActive:-1
+  const transP=c?Math.min(1,Math.max(0,(t-c.start)/0.22)):1
+  const transEase=1-Math.pow(1-transP,3)
+
+  const rows=tb.rows.slice(0,5)
+  const boardW=996
+  const x0=Math.round((1080-boardW)/2)
+  const rowH=rows.length>=5?58:rows.length===4?64:70
+  const gap=rows.length>=5?8:10
+  const titleH=tb.title?42:0
+  const totalH=titleH+rows.length*rowH+Math.max(0,rows.length-1)*gap
+  const baseBottom=(typeof tb.y==='number'&&tb.y>600)?Math.min(1415,tb.y):1386
+  const y0=Math.max(660,baseBottom-totalH)
+  const fUpper=fontStack('upper')
+  const fCap=fontStack('caption')
+
+  g.save()
+  g.globalAlpha*=introEase
+  g.translate(0,(1-introEase)*22)
+
+  let curY=y0
+  if(tb.title){
+    const tf='900 26px '+fUpper
+    g.font=tf
+    const tw=Math.min(boardW,Math.max(180,g.measureText(tb.title).width+42))
+    roundRect(540-tw/2,curY,tw,34,17)
+    g.fillStyle='rgba(12,16,24,0.78)';g.fill()
+    g.strokeStyle='rgba(243,223,135,0.55)';g.lineWidth=1.6;g.stroke()
+    drawFittedText(tb.title,540,curY+18,tw-24,tf,gold,'center')
+    curY+=titleH
+  }
+
+  rows.forEach((row,idx)=>{
+    const isNow=idx===activeIdx
+    const wasBefore=idx===prevActive
+    const blend=isNow?(wasBefore?1:transEase):(wasBefore?(1-transEase):0)
+    const bounce=isNow&&!wasBefore?Math.sin(Math.min(1,transP)*Math.PI)*0.032:0
+    const sc=1+blend*0.022+bounce
+
+    g.save()
+    const cx=x0+boardW/2, cy=curY+rowH/2
+    g.translate(cx,cy);g.scale(sc,sc);g.translate(-cx,-cy)
+
+    roundRect(x0,curY,boardW,rowH,13)
+    const rCol=Math.round(12+(37-12)*blend)
+    const gCol=Math.round(16+(99-16)*blend)
+    const bCol=Math.round(24+(235-24)*blend)
+    const aCol=(0.74+(0.94-0.74)*blend).toFixed(3)
+    g.shadowColor='rgba(0,0,0,0.45)';g.shadowBlur=blend>0.4?16:8;g.shadowOffsetY=4
+    g.fillStyle='rgba('+rCol+','+gCol+','+bCol+','+aCol+')';g.fill()
+    g.shadowColor='transparent'
+    g.strokeStyle=blend>0.4?'rgba(243,223,135,'+(0.55+0.4*blend).toFixed(2)+')':'rgba(255,255,255,0.18)'
+    g.lineWidth=blend>0.4?2.4:1.3;g.stroke()
+
+    // Left tier pill (e.g. 第一梯队 / T1)
+    const tierLabel=String(row.tier||('T'+(idx+1))).trim()
+    const tierFont='900 '+(tierLabel.length>4?22:24)+'px '+fUpper
+    g.font=tierFont
+    const badgeW=Math.min(156,Math.max(92,g.measureText(tierLabel).width+28))
+    const badgeH=rowH-16
+    roundRect(x0+10,curY+8,badgeW,badgeH,9)
+    g.fillStyle=blend>0.4?gold:(idx===0?'rgba(243,223,135,0.28)':'rgba(255,255,255,0.16)')
+    g.fill()
+    drawFittedText(tierLabel,x0+10+badgeW/2,curY+rowH/2+1,badgeW-12,tierFont,blend>0.4?'#0F172A':(idx===0?gold:'#F1F5F9'),'center')
+
+    // Right school items (clean horizontal chips or spaced row so ALL schools fit crisply)
+    const items=(Array.isArray(row.items)?row.items:[]).map(s=>String(s||'').trim()).filter(Boolean)
+    const areaX=x0+badgeW+24
+    const areaW=boardW-badgeW-38
+    if(items.length<=5){
+      const chipGap=10
+      const itemFont='900 '+(items.length<=3?28:25)+'px '+fCap
+      g.font=itemFont
+      const widths=items.map(it=>Math.max(76,g.measureText(it).width+28))
+      const rawTotal=widths.reduce((s,w)=>s+w,0)+Math.max(0,items.length-1)*chipGap
+      const fitScale=rawTotal>areaW?areaW/rawTotal:1
+      let px=areaX
+      const chipH=rowH-18
+      items.forEach((it,ii)=>{
+        const cw=widths[ii]*fitScale
+        roundRect(px,curY+9,cw,chipH,8)
+        g.fillStyle=blend>0.4?'rgba(255,255,255,0.20)':'rgba(255,255,255,0.09)'
+        g.fill()
+        drawFittedText(it,px+cw/2,curY+rowH/2+1,cw-12,itemFont,'#FFFFFF','center')
+        px+=cw+chipGap*fitScale
+      })
+    }else{
+      const joined=items.join('  ·  ')
+      drawFittedText(joined,areaX,curY+rowH/2+1,areaW,'800 24px '+fCap,'#FFFFFF','left')
+    }
+    g.restore()
+    curY+=rowH+gap
+  })
+  g.restore()
+}
 function drawFullPipBackdrop(c){
   // Full-screen summary only. Lower cards use text shadows, without a panel.
   g.save()
@@ -263,9 +372,63 @@ function drawFullPipBackdrop(c){
   g.fillRect(48,1524,984,2)
   g.restore()
 }
+function drawVideoPipBackdrop(t){
+  const vp=d&&d.videoPip
+  if(!vp||!vp.enabled)return false
+  const s=Number.isFinite(vp.startSec)?vp.startSec:0
+  const e=Number.isFinite(vp.endSec)?vp.endSec:99999
+  if(t<s-0.001||t>e+0.001)return false
+  g.save()
+  const mode=vp.backdrop||'flowing_dark'
+  if(mode==='pure_black'){
+    g.fillStyle='#05070C'
+    g.fillRect(0,0,1080,1920)
+  }else if(mode==='starfield'){
+    g.fillStyle='#060912'
+    g.fillRect(0,0,1080,1920)
+    for(let j=1;j<=110;j++){
+      const x=(j*251+37)%1080, y=(j*j*41+19)%1920
+      const r=(j%3===0)?2.0:1.2
+      const al=(0.14+((j+Math.floor(t*2))%5)*0.06).toFixed(2)
+      g.fillStyle='rgba(255,255,255,'+al+')'
+      g.beginPath();g.arc(x,y,r,0,Math.PI*2);g.fill()
+    }
+  }else{
+    // Flowing dark obsidian/indigo/gold silk gradient (subtle living motion, never dead flat black!)
+    const bg=g.createLinearGradient(0,0,1080,1920)
+    bg.addColorStop(0,'#060913')
+    bg.addColorStop(0.5,'#0C1324')
+    bg.addColorStop(1,'#05070E')
+    g.fillStyle=bg
+    g.fillRect(0,0,1080,1920)
+    const cx1=540+Math.sin(t*0.55)*260, cy1=720+Math.cos(t*0.42)*220
+    const g1=g.createRadialGradient(cx1,cy1,40,cx1,cy1,740)
+    g1.addColorStop(0,'rgba(37,99,235,0.28)')
+    g1.addColorStop(0.55,'rgba(30,58,138,0.12)')
+    g1.addColorStop(1,'rgba(6,9,19,0)')
+    g.fillStyle=g1
+    g.fillRect(0,0,1080,1920)
+    const cx2=540+Math.cos(t*0.48)*280, cy2=1260+Math.sin(t*0.38)*190
+    const g2=g.createRadialGradient(cx2,cy2,30,cx2,cy2,620)
+    g2.addColorStop(0,'rgba(243,223,135,0.18)')
+    g2.addColorStop(0.55,'rgba(243,223,135,0.06)')
+    g2.addColorStop(1,'rgba(6,9,19,0)')
+    g.fillStyle=g2
+    g.fillRect(0,0,1080,1920)
+    for(let j=1;j<=64;j++){
+      const x=(j*251+37+Math.round(t*8*(j%3+1)))%1080
+      const y=(j*j*43+19)%1920
+      g.fillStyle='rgba(255,255,255,'+(0.10+(j%4)*0.05).toFixed(2)+')'
+      g.beginPath();g.arc(x,y,(j%3===0)?1.8:1.1,0,Math.PI*2);g.fill()
+    }
+  }
+  g.restore()
+  return true
+}
 function draw(t){
   g.clearRect(0,0,1080,1920)
-  drawStarfieldBands()
+  const hasVideoPip=drawVideoPipBackdrop(t)
+  if(!hasVideoPip)drawStarfieldBands()
   if(d.title&&d.title.length){
     g.fillStyle='#000';g.fillRect(0,0,1080,510)
     d.title.slice(0,2).forEach((s,i)=>line(s,540,i?364:225,91,'upper',i?gold:'white'))
@@ -279,12 +442,18 @@ function draw(t){
   const exit=continuing?1:ease((c.end-t)/0.18)
   if(isFullPip){g.save();g.globalAlpha*=exit;drawFullPipBackdrop(c);g.restore()}
   drawPersistentSidebar(t,c)
+  drawTierBoard(t,c)
 
   const a=t-c.start-(c.delay||0)
   let z=1+((c.zoom||1)-1)*Math.sin(Math.PI*(t-c.start)/Math.max(0.05,c.end-c.start))**2
   if(v)v.style.transform='scale('+z+')'
 
-  const hasUpper=Boolean(c.upper)&&(a>=0||c.cardContinued)
+  const hasChestCustom=Array.isArray(d.customLayers)&&d.customLayers.some(l=>{
+    const s=Number.isFinite(l.startSec)?l.startSec:0, e=Number.isFinite(l.endSec)?l.endSec:99999
+    return t>=s-0.001&&t<=e+0.001&&/\bzone-(?:chest|center)\b/.test(l.html||'')
+  })
+  const chestOccupied=!isFullPip&&(hasVideoPip||Boolean(d.tierBoard&&d.tierBoard.rows&&d.tierBoard.rows.length)||hasChestCustom)
+  const hasUpper=Boolean(c.upper)&&!chestOccupied&&(a>=0||c.cardContinued)
   const light=['stagger','underline','breathe'].includes(c.motion)
   const multilineUpper=c.upper&&c.upper.includes('\n')
   const captionRows=wrapSemantic(c.caption||'',Math.max(5,Math.floor(910/c.size)))
@@ -435,7 +604,8 @@ function draw(t){
       }
     }else if(c.style==='flowchart'){
       // Airy Frosted Glass Step-by-Step Progression (restrained 3-color palette, ZERO thick gold border!)
-      const [head,body]=c.upper.includes('^')?c.upper.split('^'):['核心路径',c.upper]
+      const sepF=c.upper.includes('^')?'^':(c.upper.includes('#')?'#':'')
+      const [head,body]=sepF?[c.upper.slice(0,c.upper.indexOf(sepF)),c.upper.slice(c.upper.indexOf(sepF)+1)]:['核心路径',c.upper]
       const allSteps=(body||'').split('|').map(s=>s.trim()).filter(Boolean).slice(0,5)
       const totalSteps=allSteps.length
       const visCount=Math.max(1,Math.min(totalSteps,effectiveReveal))
@@ -520,7 +690,8 @@ function draw(t){
       })
       g.restore()
     }else if(c.style==='bars'){
-      const [headerPart,restPart]=c.upper.includes('^')?c.upper.split('^'):['核心维度对比',c.upper]
+      const sepB=c.upper.includes('^')?'^':(c.upper.includes('#')?'#':'')
+      const [headerPart,restPart]=sepB?[c.upper.slice(0,c.upper.indexOf(sepB)),c.upper.slice(c.upper.indexOf(sepB)+1)]:['核心维度对比',c.upper]
       const allRows=(restPart||'').split('|').map(s=>s.trim()).filter(Boolean).slice(0,5)
       const visCount=Math.max(1,Math.min(allRows.length,effectiveReveal))
       const rows=allRows.slice(0,visCount)
@@ -552,7 +723,8 @@ function draw(t){
       g.restore()
     }else if(c.style==='specs'){
       // FRAMELESS Floating Pill Chips (matching 曾老师深大!) OR Airy Frosted Key-Value List
-      const [head,body]=c.upper.includes('^')?c.upper.split('^'):['',c.upper]
+      const sepS=c.upper.includes('^')?'^':(c.upper.includes('#')?'#':'')
+      const [head,body]=sepS?[c.upper.slice(0,c.upper.indexOf(sepS)),c.upper.slice(c.upper.indexOf(sepS)+1)]:['',c.upper]
       const rawRows=(body||'').split('|').map(s=>s.trim()).filter(Boolean).slice(0,8)
       const parsedRows=rawRows.map((r,idx)=>{
         const starPrefix=r.startsWith('*')||r.startsWith('✦')
@@ -655,7 +827,8 @@ function draw(t){
       }
     }else if(c.style==='summary'){
       // Restrained Full-Screen Summary + Rounded Gold PiP-Safe Layout (calm 3-color palette, ZERO truncation!)
-      const [head,body]=c.upper.includes('^')?c.upper.split('^'):['核心结论总结',c.upper]
+      const sepU=c.upper.includes('^')?'^':(c.upper.includes('#')?'#':'')
+      const [head,body]=sepU?[c.upper.slice(0,c.upper.indexOf(sepU)),c.upper.slice(c.upper.indexOf(sepU)+1)]:['核心结论总结',c.upper]
       const allPts=(body||'').split('|').map(s=>s.trim()).filter(Boolean).slice(0,5)
       const visCount=Math.max(1,Math.min(allPts.length,effectiveReveal))
       const pts=allPts.slice(0,visCount)
@@ -863,9 +1036,17 @@ function draw(t){
     g.restore()
   }
   if(c.caption&&!solo&&(!light||c.upper)){
+    let captionY=c.y
+    if(hasVideoPip&&d&&d.videoPip){
+      const pipTop=Math.round(d.videoPip.y*1920)
+      const pipBot=pipTop+Math.round(d.videoPip.h*1920)
+      if(captionY>=pipTop-42&&captionY<=pipBot+42){
+        captionY=Math.min(1685,pipBot+56)
+      }
+    }
     g.save()
     g.globalAlpha*=ease((c.end-t)/.18)
-    line(c.caption,c.x,c.y,c.size,'caption','white',null,c.highlight)
+    line(c.caption,c.x,captionY,c.size,'caption','white',null,c.highlight)
     g.restore()
   }
 }

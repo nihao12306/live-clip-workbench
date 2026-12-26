@@ -893,8 +893,12 @@ export async function runUpgradedProductionPipeline(
       if (projectDataToSave) {
         const person = path.join(workDir, "person.png");
         if (fs.existsSync(person)) fs.copyFileSync(person, path.join(editableDir, "person.png"));
+        const personOutline = path.join(workDir, "person_outline.png");
+        if (fs.existsSync(personOutline)) fs.copyFileSync(personOutline, path.join(editableDir, "person_outline.png"));
         const enriched = {
           ...projectDataToSave,
+          mosaicBoxes: [],
+          beautyParams: opts.beautyParams ?? null,
           captionReview: {
             source: plan.source,
             changes: cues.flatMap((cue, i) => cue.text === originalCues[i]!.text ? [] : [{
@@ -1143,6 +1147,11 @@ export class AutoProductionService {
             nextEntry.item.percent = 100;
             nextEntry.item.result = result;
             nextEntry.item.message = `出片完成（${Math.round(result.durationSec)} 秒）`;
+            this.textWorkbench.markClipProduced(
+              nextEntry.request.jobId,
+              nextEntry.request.clipId,
+              result.outputDir,
+            );
             this.notifyDesktop(nextEntry.item);
           }
         } catch (err) {

@@ -944,5 +944,21 @@ export interface WorkbenchApi {
   rerenderReviewCovers(
     input: import("./jianying-review").RerenderReviewCoversInput,
   ): Promise<import("./jianying-review").RerenderReviewCoversResult>;
+  aiEditReviewClip(
+    input: import("./jianying-review").ReviewAiEditInput,
+  ): Promise<import("./jianying-review").ReviewAiEditResult>;
+  previewCoverCutout(
+    input: import("./jianying-review").PreviewCoverCutoutInput,
+  ): Promise<import("./jianying-review").PreviewCoverCutoutResult>;
+  applyJianyingBeauty(
+    input: import("./jianying-review").ApplyJianyingBeautyInput,
+  ): Promise<import("./jianying-review").JianyingBeautyJobStatus>;
+  pollJianyingBeautyStatus(
+    candidateId: string,
+  ): Promise<import("./jianying-review").JianyingBeautyJobStatus>;
+  getBeautyWorkerState(): Promise<import("./jianying-review").BeautyWorkerState>;
+  setBeautyWorkerEnabled(
+    enabled: boolean,
+  ): Promise<import("./jianying-review").BeautyWorkerState>;
   revealFileInFinder(filePath: string): Promise<{ ok: boolean }>;
 }

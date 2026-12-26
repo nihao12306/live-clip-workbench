@@ -7,14 +7,21 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { shell } from "electron";
 import type {
+  ApplyJianyingBeautyInput,
+  BeautyWorkerState,
+  JianyingBeautyJobStatus,
   JianyingClientStatus,
   JianyingReviewPatchV1,
   PollJianyingTaskInput,
   PollJianyingTaskResult,
+  PreviewCoverCutoutInput,
+  PreviewCoverCutoutResult,
   RerenderReviewClipInput,
   RerenderReviewClipResult,
   RerenderReviewCoversInput,
   RerenderReviewCoversResult,
+  ReviewAiEditInput,
+  ReviewAiEditResult,
   ReviewAssetSourceItem,
   ReviewBackdropOption,
   ReviewContext,
@@ -25,9 +32,25 @@ import type {
   TeacherBeautyProfile,
 } from "../shared/jianying-review";
 import { ReviewJobs } from "./review-jobs";
-import { listKnownCrestNames, teacherPortraits, storeTeacherPortrait, listAvailableBackdrops } from "./asset-library";
-import { resolveFfmpegBin, resolveFfprobeBin } from "./auto-production";
+import {
+  listKnownCrestNames,
+  teacherPortraits,
+  storeTeacherPortrait,
+  listAvailableBackdrops,
+  scanSharedAssetWhitelist,
+} from "./asset-library";
+import { launchCrossPlatformChromium, resolveFfmpegBin, resolveFfprobeBin } from "./auto-production";
+import { resolveLiveClipAssetsDir } from "./auto-production-visuals";
+import {
+  cutoutPersonCrossPlatformInBrowser,
+  cutoutPersonWithWhiteOutline,
+} from "./auto-production-cover";
 import { defaultTopTitleSpec, type LiveClipProjectData } from "./auto-production-liveclip";
+import {
+  resolveJianyingMcpEndpoint,
+  runJianyingMcpBeautyOnBase,
+} from "./jianying-mcp-client";
+import { runReviewAiEdit } from "./review-ai-agent";
 import {
   rerenderReviewClipInPlace,
   rerenderReviewCoversInPlace,
@@ -47,6 +70,7 @@ import type { PublisherService } from "./publisher-service";
 const execFileAsync = promisify(execFile);
 
 const BEAUTY_PROFILES_SETTING_KEY = "teacher-beauty-profiles-v1";
+const BEAUTY_WORKER_SETTING_KEY = "beauty-worker-enabled-v1";
 const REVIEW_DRAFT_PREFIX = "review-draft-v1:";
 const REVIEW_TASK_PREFIX = "review-task-v1:";
 
@@ -532,6 +556,11 @@ export class JianyingReviewService {
     string,
     PollJianyingTaskResult & { candidateId?: string; queueFileName?: string; queueBaseRoot?: string }
   >();
+  private readonly beautyJobs = new Map<string, JianyingBeautyJobStatus & { queueFileName?: string }>();
+  private beautyWorkerTimer: ReturnType<typeof setInterval> | null = null;
+  private beautyWorkerBusy = false;
+  private beautyWorkerProcessedCount = 0;
+  private beautyWorkerLastMessage = "";
 
   constructor(
     private readonly database: DatabaseService,
@@ -541,6 +570,114 @@ export class JianyingReviewService {
     private readonly mediaServer?: LocalMediaServer,
   ) {
     this.seedDefaultBeautyProfilesOnce();
+  }
+
+  private async isShareHealthyQuick(allowReconnect = false): Promise<string | null> {
+    const shareRoot = String(this.settings.get().clipShareRootPath ?? "").trim();
+    if (!shareRoot) return null;
+    if (this.shareStorage) {
+      const st = await this.shareStorage
+        .ensureConnected({ allowReconnect, force: false })
+        .catch(() => null);
+      return st?.connected ? shareRoot : null;
+    }
+    try {
+      await fsp.access(shareRoot);
+      return shareRoot;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Non-blocking sync of teacher beauty profiles with `<shareRoot>/_素材库/老师美颜底表.json`
+   * (merges by newest `updated_at` so all team members share presets automatically).
+   */
+  private async syncSharedBeautyProfiles(pushLocal = false): Promise<void> {
+    const shareRoot = await this.isShareHealthyQuick(false);
+    if (!shareRoot) return;
+    const libDir = path.join(shareRoot, "_素材库");
+    const sharedFile = path.join(libDir, "老师美颜底表.json");
+    const localList = this.listTeacherBeautyProfiles();
+    let remoteList: TeacherBeautyProfile[] = [];
+    try {
+      const raw = await fsp.readFile(sharedFile, "utf8");
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) remoteList = parsed as TeacherBeautyProfile[];
+    } catch {
+      // File may not exist yet
+    }
+
+    const merged = new Map<string, TeacherBeautyProfile>();
+    const keyOf = (p: TeacherBeautyProfile) => (p.teacher_name || p.teacher_id || "").trim().toLowerCase();
+    for (const p of [...localList, ...remoteList]) {
+      const k = keyOf(p);
+      if (!k) continue;
+      const prev = merged.get(k);
+      if (!prev || String(p.updated_at || "") >= String(prev.updated_at || "")) {
+        merged.set(k, p);
+      }
+    }
+    const finalList = [...merged.values()];
+    if (finalList.length > 0) {
+      this.database.setSetting(BEAUTY_PROFILES_SETTING_KEY, finalList);
+    }
+    if (pushLocal || remoteList.length === 0) {
+      try {
+        await fsp.mkdir(libDir, { recursive: true });
+        await fsp.writeFile(sharedFile, JSON.stringify(finalList, null, 2), "utf8");
+      } catch {
+        // Non-fatal if share is temporarily read-only
+      }
+    }
+  }
+
+  /**
+   * Robust clip resolver that checks an explicit `hintVideoPath` directly FIRST (avoiding
+   * false "未找到对应的成片文件" failures when full SMB scanning briefly hiccups).
+   */
+  private async resolveClipTarget(
+    candidateId: string,
+    hintVideoPath?: string,
+  ): Promise<ReviewableClipSummary | null> {
+    const cleanHint = String(hintVideoPath || "").trim();
+    const buildFromHint = async (): Promise<ReviewableClipSummary | null> => {
+      if (!cleanHint) return null;
+      try {
+        const st = await fsp.stat(cleanHint);
+        if (!st.isFile() || st.size <= 0) return null;
+        const shareRoot = String(this.settings.get().clipShareRootPath ?? "").trim();
+        const rootBase = shareRoot && cleanHint.startsWith(shareRoot) ? shareRoot : path.dirname(path.dirname(cleanHint));
+        const meta = parseClipMetadataFromPath(cleanHint, rootBase);
+        return {
+          candidateId: candidateId || meta.candidateId,
+          title: meta.title,
+          teacher: meta.teacher,
+          contentCode: meta.contentCode,
+          videoPath: cleanHint,
+          srtPath: await findMatchingSrtPathAsync(cleanHint),
+          hasDraft: Boolean(
+            this.database.getSetting<JianyingReviewPatchV1 | null>(`${REVIEW_DRAFT_PREFIX}${candidateId}`, null),
+          ),
+          mtimeMs: st.mtimeMs,
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const directHit = await buildFromHint();
+    if (directHit) return directHit;
+
+    // Retry once after forced reconnect if shareStorage is available
+    if (cleanHint && this.shareStorage) {
+      await this.shareStorage.ensureConnected({ allowReconnect: true, force: true }).catch(() => null);
+      const retryHit = await buildFromHint();
+      if (retryHit) return retryHit;
+    }
+
+    const clips = await this.listReviewableClips();
+    return clips.find((c) => c.candidateId === candidateId) ?? null;
   }
 
   private seedDefaultBeautyProfilesOnce(): void {
@@ -588,16 +725,20 @@ export class JianyingReviewService {
     if (idx >= 0) list[idx] = updated;
     else list.push(updated);
     this.database.setSetting(BEAUTY_PROFILES_SETTING_KEY, list);
+    void this.syncSharedBeautyProfiles(true).catch(() => undefined);
     return updated;
   }
 
   async listReviewableClips(): Promise<ReviewableClipSummary[]> {
     const shareRoot = String(this.settings.get().clipShareRootPath ?? "").trim();
+    let shareHealthy = false;
     if (shareRoot && this.shareStorage) {
-      const needForce = !fs.existsSync(shareRoot);
-      await this.shareStorage
-        .ensureConnected({ allowReconnect: true, force: needForce })
-        .catch(() => undefined);
+      const status = await this.shareStorage
+        .ensureConnected({ allowReconnect: true, force: false })
+        .catch(() => null);
+      shareHealthy = Boolean(status?.connected);
+    } else if (shareRoot) {
+      shareHealthy = fs.existsSync(shareRoot);
     }
 
     const pubState = await this.publisher.getState();
@@ -608,15 +749,15 @@ export class JianyingReviewService {
     for (const item of pubState.scheduleItems) {
       if (item.clipUid) scheduleByKey.set(item.clipUid.toLowerCase(), item);
       if (item.contentCode) scheduleByKey.set(item.contentCode.toLowerCase(), item);
-      if (item.media.videoPath && fs.existsSync(item.media.videoPath)) {
+      if (shareHealthy && item.media.videoPath && fs.existsSync(item.media.videoPath)) {
         scheduleByPath.set(normalizePathKey(item.media.videoPath), item);
       }
     }
 
-    // 1. Scan configured shared drive directly so freshly produced clips appear immediately
-    //    even before they are exported into the Feishu schedule table.
+    // 1. Scan configured shared drive directly ONLY when shareStorage confirmed it is healthy
+    //    (NEVER touch a frozen zombie SMB mount synchronously!).
     const scanRoots: string[] = [];
-    if (shareRoot && fs.existsSync(shareRoot)) {
+    if (shareRoot && shareHealthy) {
       scanRoots.push(shareRoot);
     }
     const localFallbackDir = path.join(this.settings.get().workspacePath, "auto_exports");
@@ -696,7 +837,12 @@ export class JianyingReviewService {
       if (!shareRoot) {
         throw new Error("尚未配置共享盘目录，请先在「本地设置」或「发布」页选好共享盘目录。");
       }
-      if (!fs.existsSync(shareRoot)) {
+      if (this.shareStorage) {
+        const st = await this.shareStorage.getStatus().catch(() => null);
+        if (st && !st.connected) {
+          throw new Error(st.message || `共享盘暂未连通（${shareRoot}），请先检查网络或代理直连设置后重试。`);
+        }
+      } else if (!fs.existsSync(shareRoot)) {
         throw new Error(`共享盘暂未连通（${shareRoot}），请先检查网络连接或在「本地设置」点击重连共享盘。`);
       }
       throw new Error("共享盘里暂无可审阅的成片，请先在「文字选稿」生成成片。");
@@ -730,6 +876,7 @@ export class JianyingReviewService {
       });
     }
 
+    await this.syncSharedBeautyProfiles(false).catch(() => undefined);
     const profiles = this.listTeacherBeautyProfiles();
     const teacherProfile =
       profiles.find(
@@ -765,14 +912,55 @@ export class JianyingReviewService {
       return `local-media://file?path=${encodeURIComponent(fp)}&v=${ver}`;
     };
 
-    const videoUrl = await registerMedia(found.videoPath);
+    const cacheLocalVideo = async (srcPath: string, kind: "base" | "beauty" | "final"): Promise<string> => {
+      try {
+        const st = await fsp.stat(srcPath);
+        const cacheDir = path.join(os.tmpdir(), "liveclip-review-cache");
+        await fsp.mkdir(cacheDir, { recursive: true });
+        const safeId = found.candidateId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+        const cachedPath = path.join(cacheDir, `${safeId}_${kind}_${Math.round(st.mtimeMs)}.mp4`);
+        const existing = await fsp.stat(cachedPath).catch(() => null);
+        if (existing && existing.size === st.size) {
+          return cachedPath;
+        }
+        const tmpCache = `${cachedPath}.${process.pid}.tmp`;
+        await fsp.copyFile(srcPath, tmpCache);
+        await fsp.rename(tmpCache, cachedPath);
+        // Keep cache tidy (max 8 recent preview files)
+        const files = await fsp.readdir(cacheDir).catch(() => [] as string[]);
+        if (files.length > 8) {
+          const stats = await Promise.all(
+            files.map(async (f) => ({
+              p: path.join(cacheDir, f),
+              mt: (await fsp.stat(path.join(cacheDir, f)).catch(() => null))?.mtimeMs ?? 0,
+            })),
+          );
+          stats.sort((a, b) => b.mt - a.mt);
+          for (const old of stats.slice(8)) {
+            await fsp.rm(old.p, { force: true }).catch(() => undefined);
+          }
+        }
+        return cachedPath;
+      } catch {
+        return srcPath;
+      }
+    };
 
-    // Load `_editable/` companion assets (clean base video, editable project, word timings, cover candidates)
+    const cachedFinalPath = await cacheLocalVideo(found.videoPath, "final");
+    const videoUrl = await registerMedia(cachedFinalPath);
+
+    // Load `_editable/` companion assets (prefer Jianying-beautified base_beauty.mp4 over base_clean.mp4!)
     const clipDir = path.dirname(found.videoPath);
     const editableDir = path.join(clipDir, "_editable");
+    const beautyBasePath = path.join(editableDir, "base_beauty.mp4");
     const cleanBasePath = path.join(editableDir, "base_clean.mp4");
-    const hasCleanBase = fs.existsSync(cleanBasePath);
-    const baseVideoUrl = hasCleanBase ? await registerMedia(cleanBasePath) : undefined;
+    const hasBeautyBase = fs.existsSync(beautyBasePath) && fs.statSync(beautyBasePath).size > 10_000;
+    const hasCleanBase = hasBeautyBase || fs.existsSync(cleanBasePath);
+    const activeBasePath = hasBeautyBase ? beautyBasePath : cleanBasePath;
+    const cachedBasePath = hasCleanBase
+      ? await cacheLocalVideo(activeBasePath, hasBeautyBase ? "beauty" : "base")
+      : undefined;
+    const baseVideoUrl = cachedBasePath ? await registerMedia(cachedBasePath) : undefined;
 
     let editableProject: ReviewEditableProject | null = null;
     let savedCoverCfg: Partial<ReviewCoverConfig> | null = null;
@@ -897,9 +1085,19 @@ export class JianyingReviewService {
     const portraits = await Promise.all(library.map(async file => ({
       id: path.basename(file), url: await registerMedia(file),
     })));
+    const outlinePngPath = path.join(editableDir, "person_outline.png");
+    const rawPersonPngPath = path.join(editableDir, "person.png");
+    const existingCutoutFile = fs.existsSync(outlinePngPath)
+      ? outlinePngPath
+      : fs.existsSync(rawPersonPngPath)
+        ? rawPersonPngPath
+        : undefined;
+    const cutoutUrl = existingCutoutFile ? await registerMedia(existingCutoutFile) : undefined;
+
     const coverState: ReviewCoverState = {
       portraits, libraryWarning, portraitWarning: savedCoverCfg?.portraitWarning,
-      canStore: !!savedCoverCfg?.portraitComplete && fs.existsSync(path.join(editableDir, "person.png")),
+      canStore: !!savedCoverCfg?.portraitComplete && fs.existsSync(rawPersonPngPath),
+      cutoutUrl,
       personScale: savedCoverCfg?.personScale, personOffset: savedCoverCfg?.personOffset,
       mainSizeDelta: savedCoverCfg?.mainSizeDelta, subSizeDelta: savedCoverCfg?.subSizeDelta,
       portraitId: savedCoverCfg?.portraitId,
@@ -925,12 +1123,32 @@ export class JianyingReviewService {
     const sharedDriveWarning =
       backdropInfo.warning || editableProject.sharedDriveWarning || undefined;
 
+    const assetsDir = resolveLiveClipAssetsDir();
+    const assetsDirReg =
+      this.mediaServer && fs.existsSync(assetsDir)
+        ? await this.mediaServer.registerDirectoryUrl(assetsDir)
+        : undefined;
+    const logoUrls: Record<string, string> = {};
+    try {
+      const wl = scanSharedAssetWhitelist({ shareRootPath: shareRoot, assetsDir });
+      for (const logo of wl.companyLogos) {
+        if (fs.existsSync(logo.filePath)) {
+          logoUrls[logo.name] = await registerMedia(logo.filePath);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
     return {
       candidate_id: found.candidateId,
       teacher_name: found.teacher,
       video_url: videoUrl,
       video_path: found.videoPath,
       schoolNames: listKnownCrestNames(),
+      assets_base_url: assetsDirReg?.baseUrl,
+      assets_token: assetsDirReg?.token,
+      logo_urls: logoUrls,
       base_video_url: baseVideoUrl,
       has_editable_layers: hasCleanBase,
       editable_project: editableProject,
@@ -972,10 +1190,9 @@ export class JianyingReviewService {
   }
 
   private async renderClip(input: RerenderReviewClipInput): Promise<RerenderReviewClipResult> {
-    const clips = await this.listReviewableClips();
-    const found = clips.find((c) => c.candidateId === input.candidate_id);
+    const found = await this.resolveClipTarget(input.candidate_id, input.video_path);
     if (!found) {
-      throw new Error("未找到对应的成片文件，请刷新片单后重试");
+      throw new Error("未找到对应的成片文件，请确认共享盘连通后点「刷新」重试");
     }
     const ffmpegBin = this.resolveFfmpegBin();
     const ffprobeBin = this.resolveFfprobeBin(ffmpegBin);
@@ -987,6 +1204,7 @@ export class JianyingReviewService {
       projectData: input.project as unknown as LiveClipProjectData,
       cutSegments: input.cut_segments || [],
       annotations: input.visual_annotations || [],
+      beautyParams: input.beauty_params,
       ffmpegBin,
       ffprobeBin,
       shareRootPath: shareRoot && fs.existsSync(shareRoot) ? shareRoot : undefined,
@@ -1010,10 +1228,9 @@ export class JianyingReviewService {
   }
 
   private async renderCovers(input: RerenderReviewCoversInput): Promise<RerenderReviewCoversResult> {
-    const clips = await this.listReviewableClips();
-    const found = clips.find((c) => c.candidateId === input.candidate_id);
+    const found = await this.resolveClipTarget(input.candidate_id, input.video_path);
     if (!found) {
-      throw new Error("未找到对应的成片文件夹，请刷新片单后重试");
+      throw new Error("未找到对应的成片文件夹，请确认共享盘连通后点「刷新」重试");
     }
     const clipDir = path.dirname(found.videoPath);
     const dirEntries = await fsp.readdir(clipDir).catch(() => [] as string[]);
@@ -1090,6 +1307,600 @@ export class JianyingReviewService {
       portraitId: res.coverConfig.portraitId,
       message: `已重新生成竖/横双封面${res.coverConfig.portraitSource === "library" ? "，已采用完整透明人像" : ""}。`,
     };
+  }
+
+  async aiEditReviewClip(input: ReviewAiEditInput): Promise<ReviewAiEditResult> {
+    const clips = await this.listReviewableClips();
+    const found = clips.find((c) => c.candidateId === input.candidate_id);
+    const appSettings = this.settings.get();
+    const apiKey = this.settings.getApiKey();
+    const llm = apiKey
+      ? {
+          baseUrl: appSettings.deepseekBaseUrl || "https://api.deepseek.com/v1",
+          apiKey,
+          model: appSettings.deepseekModel || "deepseek-chat",
+        }
+      : undefined;
+    return runReviewAiEdit({
+      ...input,
+      teacherName: found?.teacher,
+      llm,
+    });
+  }
+
+  async previewCoverCutout(input: PreviewCoverCutoutInput): Promise<PreviewCoverCutoutResult> {
+    const found = await this.resolveClipTarget(input.candidate_id, input.video_path);
+    if (!found) throw new Error("未找到对应的成片文件夹，请确认共享盘已连通后重试");
+
+    const clipDir = path.dirname(found.videoPath);
+    const editableDir = path.join(clipDir, "_editable");
+    const candDir = path.join(editableDir, "cover_candidates");
+    const shareRoot = String(this.settings.get().clipShareRootPath ?? "").trim();
+    const assetsDir = resolveLiveClipAssetsDir();
+    const beauty = input.beautyStrength !== undefined ? Math.max(0, Math.min(1, input.beautyStrength)) : 0.68;
+
+    let srcFile = "";
+    let isTransparentLib = false;
+    if (input.portraitId) {
+      const local = this.pickedPortraits.get(found.candidateId);
+      if (input.portraitId === "current") {
+        srcFile = path.join(editableDir, "person.png");
+        isTransparentLib = true;
+      } else if (local?.id === input.portraitId) {
+        srcFile = local.file;
+      } else {
+        const lib = await teacherPortraits(shareRoot, found.teacher).catch(() => []);
+        const matched = lib.find((p) => path.basename(p) === input.portraitId);
+        if (matched) {
+          srcFile = matched;
+          isTransparentLib = true;
+        }
+      }
+    }
+    if (!srcFile && input.selectedFrameFile) {
+      const cand = path.join(candDir, path.basename(input.selectedFrameFile));
+      if (fs.existsSync(cand)) srcFile = cand;
+    }
+    if (!srcFile || !fs.existsSync(srcFile)) {
+      throw new Error("未找到所选人物画面");
+    }
+
+    const st = await fsp.stat(srcFile);
+    const hash = crypto
+      .createHash("sha256")
+      .update(`${srcFile}:${st.mtimeMs}:${beauty.toFixed(2)}:${isTransparentLib}`)
+      .digest("hex")
+      .slice(0, 16);
+    const previewDir = path.join(os.tmpdir(), "liveclip-cover-preview");
+    await fsp.mkdir(previewDir, { recursive: true });
+    const outPng = path.join(previewDir, `cutout_${hash}.png`);
+
+    if (!fs.existsSync(outPng)) {
+      let done = false;
+      if (!isTransparentLib) {
+        done = await cutoutPersonWithWhiteOutline({
+          assetsDir,
+          sourceFramePath: srcFile,
+          outputPngPath: outPng,
+          strokePx: 14,
+          beautyStrength: beauty,
+        });
+      }
+      if (!done) {
+        const browser = await launchCrossPlatformChromium();
+        if (!browser) throw new Error("未检测到 Chrome 或 Edge，无法预览抠图");
+        try {
+          await cutoutPersonCrossPlatformInBrowser({
+            browser,
+            sourceFramePath: srcFile,
+            outputPngPath: outPng,
+            strokePx: 14,
+            beautyStrength: isTransparentLib ? 0 : beauty,
+            requireTransparent: isTransparentLib,
+            localPicture: Boolean(input.portraitId),
+          });
+        } finally {
+          await browser.close();
+        }
+      }
+    }
+
+    const ver = Date.now();
+    const base = this.mediaServer
+      ? await this.mediaServer.registerFileUrl(outPng)
+      : `local-media://file?path=${encodeURIComponent(outPng)}`;
+    return {
+      ok: true,
+      cutoutUrl: `${base}${base.includes("?") ? "&" : "?"}v=${ver}`,
+    };
+  }
+
+  private async enqueueRemoteBeautyJob(
+    found: ReviewableClipSummary,
+    input: ApplyJianyingBeautyInput,
+    extraReason?: string,
+  ): Promise<JianyingBeautyJobStatus> {
+    const shareRoot = await this.isShareHealthyQuick(true);
+    if (!shareRoot) {
+      return {
+        ok: false,
+        candidate_id: input.candidate_id,
+        mode: "unavailable",
+        status: "failed",
+        message: "本机未就绪剪映 MCP，且当前共享盘未连通，无法派单给云端电脑（192.168.12.2）。请先连好共享盘后重试。",
+        updated_at: new Date().toISOString(),
+      };
+    }
+
+    const relPath = path.relative(path.resolve(shareRoot), path.resolve(found.videoPath)).replace(/\\/g, "/");
+    if (!relPath || relPath.startsWith("..")) {
+      return {
+        ok: false,
+        candidate_id: input.candidate_id,
+        mode: "unavailable",
+        status: "failed",
+        message: "当前片子不在共享盘目录内，云端电脑无法读取；请确保片子保存在共享盘后再点「用剪映加美颜」。",
+        updated_at: new Date().toISOString(),
+      };
+    }
+
+    const pendingDir = path.join(shareRoot, "_review_queue", "beauty_pending");
+    await fsp.mkdir(pendingDir, { recursive: true });
+    const safeId = input.candidate_id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+    const jobId = `beauty_${safeId}_${Date.now()}`;
+    const fileName = `${jobId}.json`;
+    const payload = {
+      schema: "liveclip-jianying-beauty-job/v1",
+      job_id: jobId,
+      candidate_id: input.candidate_id,
+      teacher_name: input.teacher_name || found.teacher,
+      relative_video_path: relPath,
+      beauty_params: input.beauty_params,
+      project: input.project,
+      cut_segments: input.cut_segments || [],
+      created_at: new Date().toISOString(),
+    };
+    await fsp.writeFile(path.join(pendingDir, fileName), JSON.stringify(payload, null, 2), "utf8");
+
+    const statusObj: JianyingBeautyJobStatus & { queueFileName?: string } = {
+      ok: true,
+      candidate_id: input.candidate_id,
+      mode: "remote_queue",
+      status: "queued",
+      job_id: jobId,
+      queueFileName: fileName,
+      message: extraReason
+        ? `${extraReason}，已自动转交云端电脑（192.168.12.2）排队套用剪映原生美颜…`
+        : "已自动派给云端电脑（192.168.12.2）排队套用剪映原生美颜，完成后会自动刷新预览。",
+      updated_at: new Date().toISOString(),
+    };
+    this.beautyJobs.set(input.candidate_id, statusObj);
+    const { queueFileName: _q, ...clean } = statusObj;
+    return clean;
+  }
+
+  /**
+   * Dual-channel Jianying Native Beauty:
+   * - Machine WITH Jianying + MCP: runs local `jianying-mcp` in background on `_editable/base_clean.mp4`
+   *   -> writes `_editable/base_beauty.mp4` -> re-composites crisp subtitles/boards/mosaics on top.
+   * - Machine WITHOUT Jianying (or older Jianying): enqueues job to `<shareRoot>/_review_queue/beauty_pending/`
+   *   for the always-on office PC (192.168.12.2) to process automatically!
+   */
+  async applyJianyingBeauty(input: ApplyJianyingBeautyInput): Promise<JianyingBeautyJobStatus> {
+    const found = await this.resolveClipTarget(input.candidate_id, input.video_path);
+    if (!found) {
+      return {
+        ok: false,
+        candidate_id: input.candidate_id,
+        mode: "unavailable",
+        status: "failed",
+        message: "未找到对应的成片文件，请确认共享盘连通后点「刷新」重试。",
+        updated_at: new Date().toISOString(),
+      };
+    }
+
+    const editableDir = path.join(path.dirname(found.videoPath), "_editable");
+    const cleanBasePath = path.join(editableDir, "base_clean.mp4");
+    const baseSource = fs.existsSync(cleanBasePath) ? cleanBasePath : found.videoPath;
+    const beautyOutPath = path.join(editableDir, "base_beauty.mp4");
+
+    const hasLocalApp = Boolean(detectJianyingAppPath());
+    const hasLocalMcp = Boolean(resolveJianyingMcpEndpoint());
+
+    if (!hasLocalApp || !hasLocalMcp) {
+      return this.enqueueRemoteBeautyJob(found, input);
+    }
+
+    const jobId = `local_beauty_${Date.now()}`;
+    const initial: JianyingBeautyJobStatus = {
+      ok: true,
+      candidate_id: input.candidate_id,
+      mode: "local_mcp",
+      status: "running",
+      job_id: jobId,
+      message: "正在连接本机剪映专业版套用原生美颜…",
+      updated_at: new Date().toISOString(),
+    };
+    this.beautyJobs.set(input.candidate_id, initial);
+
+    // Run asynchronously so UI stays 100% responsive and polls progress smoothly
+    void (async () => {
+      try {
+        await fsp.mkdir(editableDir, { recursive: true });
+        const safeId = input.candidate_id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+        const workDir = path.join(os.tmpdir(), "liveclip-jy-beauty", safeId);
+        const res = await runJianyingMcpBeautyOnBase({
+          baseVideoPath: baseSource,
+          outputVideoPath: beautyOutPath,
+          beautyParams: input.beauty_params,
+          teacherName: input.teacher_name || found.teacher,
+          workDir,
+          onStatus: (msg) => {
+            this.beautyJobs.set(input.candidate_id, {
+              ok: true,
+              candidate_id: input.candidate_id,
+              mode: "local_mcp",
+              status: "running",
+              job_id: jobId,
+              message: msg,
+              updated_at: new Date().toISOString(),
+            });
+          },
+        });
+
+        if (res.status === "needs_upgrade") {
+          // If local Jianying is too old for MCP AND shared drive is connected, seamlessly route to 192.168.12.2!
+          const shareRoot = await this.isShareHealthyQuick(false);
+          if (shareRoot && path.resolve(found.videoPath).startsWith(path.resolve(shareRoot))) {
+            await this.enqueueRemoteBeautyJob(found, input, "本机剪映需升级才支持直连");
+            return;
+          }
+          this.beautyJobs.set(input.candidate_id, {
+            ok: false,
+            candidate_id: input.candidate_id,
+            mode: "local_mcp",
+            status: "needs_upgrade",
+            job_id: jobId,
+            message: res.message,
+            updated_at: new Date().toISOString(),
+          });
+          return;
+        }
+
+        if (!res.ok) {
+          this.beautyJobs.set(input.candidate_id, {
+            ok: false,
+            candidate_id: input.candidate_id,
+            mode: "local_mcp",
+            status: "failed",
+            job_id: jobId,
+            message: res.message,
+            updated_at: new Date().toISOString(),
+          });
+          return;
+        }
+
+        // Re-composite crisp subtitles/boards/mosaics on top of newly beautified base_beauty.mp4!
+        this.beautyJobs.set(input.candidate_id, {
+          ok: true,
+          candidate_id: input.candidate_id,
+          mode: "local_mcp",
+          status: "running",
+          job_id: jobId,
+          message: "剪映美颜底片已回传，正在合成高清成片…",
+          updated_at: new Date().toISOString(),
+        });
+        const ffmpegBin = this.resolveFfmpegBin();
+        const ffprobeBin = this.resolveFfprobeBin(ffmpegBin);
+        const shareRoot = String(this.settings.get().clipShareRootPath ?? "").trim();
+        await rerenderReviewClipInPlace({
+          clipVideoPath: found.videoPath,
+          srtPath: found.srtPath,
+          projectData: { ...input.project, beautyParams: input.beauty_params } as unknown as LiveClipProjectData,
+          cutSegments: input.cut_segments || [],
+          annotations: [],
+          beautyParams: input.beauty_params,
+          ffmpegBin,
+          ffprobeBin,
+          shareRootPath: shareRoot && fs.existsSync(shareRoot) ? shareRoot : undefined,
+        });
+
+        this.beautyJobs.set(input.candidate_id, {
+          ok: true,
+          candidate_id: input.candidate_id,
+          mode: "local_mcp",
+          status: "done",
+          job_id: jobId,
+          message: "剪映原生美颜已完成，成片与左侧预览已自动更新！",
+          updated_at: new Date().toISOString(),
+        });
+      } catch (error) {
+        this.beautyJobs.set(input.candidate_id, {
+          ok: false,
+          candidate_id: input.candidate_id,
+          mode: "local_mcp",
+          status: "failed",
+          job_id: jobId,
+          message: error instanceof Error ? error.message : String(error),
+          updated_at: new Date().toISOString(),
+        });
+      }
+    })();
+
+    return initial;
+  }
+
+  async pollJianyingBeautyStatus(candidateId: string): Promise<JianyingBeautyJobStatus> {
+    const existing = this.beautyJobs.get(candidateId);
+    if (existing && existing.mode === "local_mcp") {
+      const { queueFileName: _q, ...clean } = existing;
+      return clean;
+    }
+
+    const shareRoot = await this.isShareHealthyQuick(false);
+    if (shareRoot) {
+      const qRoot = path.join(shareRoot, "_review_queue");
+      const safeId = candidateId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+      const targetName = existing?.queueFileName;
+      const checkDir = async (sub: string): Promise<{ file: string; path: string } | null> => {
+        const dir = path.join(qRoot, sub);
+        if (targetName) {
+          const p = path.join(dir, targetName);
+          try {
+            await fsp.access(p);
+            return { file: targetName, path: p };
+          } catch {
+            // fall through
+          }
+        }
+        try {
+          const files = (await fsp.readdir(dir))
+            .filter((f) => f.endsWith(".json") && f.includes(`beauty_${safeId}_`))
+            .sort();
+          const last = files[files.length - 1];
+          return last ? { file: last, path: path.join(dir, last) } : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const doneHit = await checkDir("beauty_done");
+      if (doneHit) {
+        let msg = "云端电脑已完成剪映原生美颜，预览与成片已自动更新！";
+        try {
+          const j = JSON.parse(await fsp.readFile(doneHit.path, "utf8")) as { message?: string };
+          if (j.message) msg = j.message;
+        } catch {
+          // ignore
+        }
+        const res: JianyingBeautyJobStatus = {
+          ok: true,
+          candidate_id: candidateId,
+          mode: "remote_queue",
+          status: "done",
+          message: msg,
+          updated_at: new Date().toISOString(),
+        };
+        this.beautyJobs.set(candidateId, { ...res, queueFileName: doneHit.file });
+        return res;
+      }
+
+      const failHit = await checkDir("beauty_failed");
+      if (failHit) {
+        let msg = "云端电脑处理剪映美颜时出错，请稍后重试。";
+        try {
+          const j = JSON.parse(await fsp.readFile(failHit.path, "utf8")) as { message?: string };
+          if (j.message) msg = j.message;
+        } catch {
+          // ignore
+        }
+        const res: JianyingBeautyJobStatus = {
+          ok: false,
+          candidate_id: candidateId,
+          mode: "remote_queue",
+          status: "failed",
+          message: msg,
+          updated_at: new Date().toISOString(),
+        };
+        this.beautyJobs.set(candidateId, { ...res, queueFileName: failHit.file });
+        return res;
+      }
+
+      const procHit = await checkDir("beauty_processing");
+      if (procHit) {
+        return {
+          ok: true,
+          candidate_id: candidateId,
+          mode: "remote_queue",
+          status: "running",
+          message: "云端电脑（192.168.12.2）已接单，正在剪映中精修人像美颜…",
+          updated_at: new Date().toISOString(),
+        };
+      }
+
+      const pendHit = await checkDir("beauty_pending");
+      if (pendHit) {
+        return {
+          ok: true,
+          candidate_id: candidateId,
+          mode: "remote_queue",
+          status: "queued",
+          message: "美颜单已送达共享盘，等待云端电脑（192.168.12.2）自动接单…",
+          updated_at: new Date().toISOString(),
+        };
+      }
+    }
+
+    if (existing) {
+      const { queueFileName: _q, ...clean } = existing;
+      return clean;
+    }
+
+    return {
+      ok: true,
+      candidate_id: candidateId,
+      mode: detectJianyingAppPath() && resolveJianyingMcpEndpoint() ? "local_mcp" : "remote_queue",
+      status: "idle",
+      message: "",
+    };
+  }
+
+  getBeautyWorkerState(): BeautyWorkerState {
+    const enabled = Boolean(this.database.getSetting<boolean>(BEAUTY_WORKER_SETTING_KEY, false));
+    return {
+      enabled,
+      mcpInstalled: Boolean(resolveJianyingMcpEndpoint()),
+      jianyingInstalled: Boolean(detectJianyingAppPath()),
+      busy: this.beautyWorkerBusy,
+      lastMessage: this.beautyWorkerLastMessage || undefined,
+      processedCount: this.beautyWorkerProcessedCount,
+    };
+  }
+
+  setBeautyWorkerEnabled(enabled: boolean): BeautyWorkerState {
+    this.database.setSetting(BEAUTY_WORKER_SETTING_KEY, Boolean(enabled));
+    if (enabled) {
+      this.startBeautyWorkerIfEnabled();
+    } else {
+      this.stopBeautyWorker();
+    }
+    return this.getBeautyWorkerState();
+  }
+
+  startBeautyWorkerIfEnabled(): void {
+    const enabled = Boolean(this.database.getSetting<boolean>(BEAUTY_WORKER_SETTING_KEY, false));
+    if (!enabled) return;
+    if (this.beautyWorkerTimer) return;
+    void this.pollCloudBeautyQueueOnce();
+    this.beautyWorkerTimer = setInterval(() => {
+      void this.pollCloudBeautyQueueOnce();
+    }, 15_000);
+    this.beautyWorkerTimer.unref?.();
+  }
+
+  stopBeautyWorker(): void {
+    if (this.beautyWorkerTimer) {
+      clearInterval(this.beautyWorkerTimer);
+      this.beautyWorkerTimer = null;
+    }
+  }
+
+  private async pollCloudBeautyQueueOnce(): Promise<void> {
+    if (this.beautyWorkerBusy) return;
+    if (!detectJianyingAppPath() || !resolveJianyingMcpEndpoint()) {
+      this.beautyWorkerLastMessage = "本机未检测到剪映专业版或剪映 MCP，等待就绪。";
+      return;
+    }
+    const shareRoot = await this.isShareHealthyQuick(false);
+    if (!shareRoot) return;
+
+    const qRoot = path.join(shareRoot, "_review_queue");
+    const pendingDir = path.join(qRoot, "beauty_pending");
+    const procDir = path.join(qRoot, "beauty_processing");
+    const doneDir = path.join(qRoot, "beauty_done");
+    const failDir = path.join(qRoot, "beauty_failed");
+
+    let files: string[] = [];
+    try {
+      files = (await fsp.readdir(pendingDir)).filter((f) => f.endsWith(".json")).sort();
+    } catch {
+      return;
+    }
+    if (files.length === 0) return;
+
+    const targetFile = files[0]!;
+    this.beautyWorkerBusy = true;
+    try {
+      await fsp.mkdir(procDir, { recursive: true });
+      await fsp.mkdir(doneDir, { recursive: true });
+      await fsp.mkdir(failDir, { recursive: true });
+
+      const pendPath = path.join(pendingDir, targetFile);
+      const procPath = path.join(procDir, targetFile);
+      try {
+        await fsp.rename(pendPath, procPath);
+      } catch {
+        return; // Picked up by another worker
+      }
+
+      const job = JSON.parse(await fsp.readFile(procPath, "utf8")) as {
+        job_id?: string;
+        candidate_id: string;
+        teacher_name?: string;
+        relative_video_path: string;
+        beauty_params: TeacherBeautyProfile["params"];
+        project: ReviewEditableProject;
+        cut_segments?: ApplyJianyingBeautyInput["cut_segments"];
+      };
+
+      this.beautyWorkerLastMessage = `正在用剪映处理「${job.teacher_name || "老师"}」美颜单…`;
+      const clipVideoPath = path.join(shareRoot, job.relative_video_path);
+      if (!fs.existsSync(clipVideoPath)) {
+        throw new Error(`未找到共享盘成片：${job.relative_video_path}`);
+      }
+      const editableDir = path.join(path.dirname(clipVideoPath), "_editable");
+      await fsp.mkdir(editableDir, { recursive: true });
+      const cleanBasePath = path.join(editableDir, "base_clean.mp4");
+      const baseSource = fs.existsSync(cleanBasePath) ? cleanBasePath : clipVideoPath;
+      const beautyOutPath = path.join(editableDir, "base_beauty.mp4");
+      const workDir = path.join(os.tmpdir(), "liveclip-jy-beauty", job.job_id || "worker");
+
+      const res = await runJianyingMcpBeautyOnBase({
+        baseVideoPath: baseSource,
+        outputVideoPath: beautyOutPath,
+        beautyParams: job.beauty_params,
+        teacherName: job.teacher_name,
+        workDir,
+        onStatus: (m) => {
+          this.beautyWorkerLastMessage = m;
+        },
+      });
+      if (!res.ok) {
+        throw new Error(res.message);
+      }
+
+      const ffmpegBin = this.resolveFfmpegBin();
+      const ffprobeBin = this.resolveFfprobeBin(ffmpegBin);
+      await rerenderReviewClipInPlace({
+        clipVideoPath,
+        srtPath: await findMatchingSrtPathAsync(clipVideoPath),
+        projectData: { ...job.project, beautyParams: job.beauty_params } as unknown as LiveClipProjectData,
+        cutSegments: job.cut_segments || [],
+        annotations: [],
+        beautyParams: job.beauty_params,
+        ffmpegBin,
+        ffprobeBin,
+        shareRootPath: shareRoot,
+      });
+
+      const doneReceipt = {
+        ...job,
+        status: "done",
+        message: "云端电脑已完成剪映原生美颜，预览与成片已自动更新！",
+        finished_at: new Date().toISOString(),
+      };
+      await fsp.writeFile(path.join(doneDir, targetFile), JSON.stringify(doneReceipt, null, 2), "utf8");
+      await fsp.rm(procPath, { force: true }).catch(() => undefined);
+      this.beautyWorkerProcessedCount += 1;
+      this.beautyWorkerLastMessage = `已完成 ${this.beautyWorkerProcessedCount} 单（最近：${job.teacher_name || "老师"}）`;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.beautyWorkerLastMessage = `接单失败：${msg}`;
+      try {
+        const procPath = path.join(procDir, targetFile);
+        const failReceipt = {
+          status: "failed",
+          message: msg,
+          finished_at: new Date().toISOString(),
+        };
+        await fsp.writeFile(path.join(failDir, targetFile), JSON.stringify(failReceipt, null, 2), "utf8");
+        await fsp.rm(procPath, { force: true }).catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    } finally {
+      this.beautyWorkerBusy = false;
+    }
   }
 
   saveReviewDraft(patch: JianyingReviewPatchV1): { ok: boolean; saved_at: string } {

@@ -1105,6 +1105,18 @@ export class TextWorkbench {
     return clip;
   }
 
+  markClipProduced(jobId: string, clipId: string, outputDir: string) {
+    try {
+      const { job, clip } = this.get(jobId, clipId);
+      clip.producedAt = new Date().toISOString();
+      clip.producedDir = outputDir;
+      this.persist(job);
+      return clip;
+    } catch {
+      return null;
+    }
+  }
+
   save(jobId: string, clipId: string, input: unknown): TextClip {
     const { job, clip } = this.get(jobId, clipId);
     const edit = validateTextEdit(input, clip.units);

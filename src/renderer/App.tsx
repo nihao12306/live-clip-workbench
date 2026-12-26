@@ -42,6 +42,7 @@ import { TextSelectionView } from "./TextSelectionView";
 import { TeacherRulesView } from "./TeacherRulesView";
 import { PublishView } from "./PublishView";
 import { ReviewStudioView } from "./ReviewStudioView";
+import { GlobalProduceQueue } from "./GlobalProduceQueue";
 import bgWeatherSunnyUrl from "./assets/bg-weather-sunny.jpg";
 import bgWeatherCloudyUrl from "./assets/bg-weather-cloudy.jpg";
 import bgWeatherRainyUrl from "./assets/bg-weather-rainy.jpg";
@@ -770,6 +771,7 @@ function App() {
           />
         )}
       </main>
+      <GlobalProduceQueue onOpenReview={() => setView("review")} />
       {accountModal && (
         <AccountEditor
           account={accountModal === "new" ? undefined : accountModal}

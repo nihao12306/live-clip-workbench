@@ -101,6 +101,12 @@ export interface JianyingReviewPatchV1 {
   /** 可选：美颜调整记录（若未改美颜可省略或为空数组） */
   beauty_adjustments?: BeautyAdjustmentItem[];
   visual_annotations: VisualAnnotationItem[];
+  /** 自动暂存的审阅工程状态（含自由画板/梯队榜/打码/文字微调），重开或重装后无损恢复 */
+  saved_project?: ReviewEditableProject | null;
+  /** 自动暂存的美颜参数 */
+  saved_beauty_params?: TeacherBeautyParams | null;
+  /** 自动暂存的 AI 改片对话记录 */
+  saved_chat?: ReviewAiChatTurn[];
 }
 
 /** 剪映 12.0.0 美颜参数（0~100 滑块 + 肤色档位 + 脸型开关/子项预留） */
@@ -207,11 +213,43 @@ export interface PortraitControls {
   portraitId?: string;
 }
 
+export interface ReviewMosaicBox {
+  id?: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  startSec?: number;
+  endSec?: number;
+  strength: "fine" | "medium" | "coarse";
+  mode: "mosaic" | "blur";
+  label?: string;
+}
+
+export interface ReviewSidebarRail {
+  title?: string;
+  startCueId: number;
+  items: Array<{ code: string; name: string; sub?: string }>;
+}
+
+/** 胸前中下方（字幕上方）多行分级梯队榜单：支持 12~20 所学校按梯队分行，讲到哪一行自动高亮跳动 */
+export interface ReviewTierBoard {
+  title?: string;
+  startCueId: number;
+  /** 可选自定义垂直中心/底边锚点（默认 1390，稳压字幕上方不挡脸） */
+  y?: number;
+  rows: Array<{
+    tier: string;
+    items: string[];
+  }>;
+}
+
 export interface ReviewCoverState extends PortraitControls {
   portraits?: Array<{id: string; url: string}>;
   portraitWarning?: string;
   libraryWarning?: string;
   canStore?: boolean;
+  cutoutUrl?: string;
   portraitUrl?: string;
   landscapeUrl?: string;
   portraitPath?: string;
@@ -240,6 +278,13 @@ export interface ReviewEditableCue {
   motion: string;
   cardContinued?: boolean;
   layout?: "lower_card" | "pip_full";
+  pipCorner?: "bottom-right" | "top-right";
+  stepCues?: number[];
+  railActive?: number[];
+  railBadges?: Record<string, string>;
+  /** 胸前分级梯队榜当前正在讲的梯队行序号（0-based，讲哪级亮哪级） */
+  tierActive?: number;
+  second?: number;
   x: number;
   y: number;
   size: number;
@@ -249,6 +294,38 @@ export interface ReviewEditableCue {
   highlight: string;
   delay: number;
   zoom: number;
+}
+
+/** AI 万能自由画板图层（HTML/CSS/SVG 离线安全渲染，预览与 MP4 导出 100% 同源一致） */
+export interface ReviewCustomLayer {
+  id: string;
+  label: string;
+  startSec: number;
+  endSec: number;
+  html: string;
+  css?: string;
+  timeline?: Array<{
+    cueIds?: number[];
+    startSec?: number;
+    endSec?: number;
+    activeStep: string;
+  }>;
+}
+
+/** 真实全屏底幕＋老师真人小窗画中画配置（预览与导出 100% 同源缩放真人视频，绝不画空黑框） */
+export interface ReviewVideoPipConfig {
+  enabled: boolean;
+  /** 底幕风格：flowing_dark（流光暗夜渐变）｜starfield（微星光黑幕）｜pure_black（纯黑） */
+  backdrop: "flowing_dark" | "starfield" | "pure_black";
+  /** 老师真人小窗在 1080×1920 画面上的归一化位置与尺寸（0..1） */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  startSec?: number;
+  endSec?: number;
+  borderColor?: string;
+  borderRadius?: number;
 }
 
 export interface ReviewEditableProject {
@@ -268,6 +345,12 @@ export interface ReviewEditableProject {
     sizeSub: number;
     visible: boolean;
   };
+  sidebar?: ReviewSidebarRail;
+  tierBoard?: ReviewTierBoard;
+  customLayers?: ReviewCustomLayer[];
+  videoPip?: ReviewVideoPipConfig | null;
+  mosaicBoxes?: ReviewMosaicBox[];
+  beautyParams?: TeacherBeautyParams | null;
   fonts: Record<string, string>;
   logos: Record<string, string>;
   assetSources: ReviewAssetSourceItem[];
@@ -284,7 +367,15 @@ export interface ReviewContext {
   video_url: string;
   video_path?: string;
   schoolNames?: string[];
-  /** 若存在未烧字的干净底片，提供给画布实时交互叠加预览 */
+  /** 本机静态资源目录基址（用于审阅页 100% 同款加载 147 枚校徽、字体与企业 Logo） */
+  assets_base_url?: string;
+  assets_token?: string;
+  /** 离线 468 点人脸网格资源基址（供审阅页实时纯人脸美颜使用，零联网） */
+  face_mesh_base_url?: string;
+  face_mesh_token?: string;
+  /** 共享盘/本地真实企业 Logo 名称 → HTTP 预览地址 */
+  logo_urls?: Record<string, string>;
+  /** 若存在未烧字的干净底片，提供给画布实时交互叠加预览（已本机缓存防掉盘） */
   base_video_url?: string;
   /** 本条成片是否支持审阅台内直接拖拽/重出成片 */
   has_editable_layers?: boolean;
@@ -309,9 +400,89 @@ export interface ReviewContext {
 
 export interface RerenderReviewClipInput {
   candidate_id: string;
+  video_path?: string;
   project: ReviewEditableProject;
   cut_segments: CutSegmentItem[];
   visual_annotations: VisualAnnotationItem[];
+  beauty_params?: TeacherBeautyParams | null;
+}
+
+export interface ReviewAiReferenceImage {
+  /** Base64 Data URL（image/jpeg;base64,...），自动压缩至 <=1024px 防卡顿 */
+  dataUrl: string;
+  name?: string;
+}
+
+export interface ReviewAiChatTurn {
+  role: "user" | "assistant";
+  content: string;
+  images?: ReviewAiReferenceImage[];
+}
+
+export interface ReviewAiEditInput {
+  candidate_id: string;
+  message: string;
+  history: ReviewAiChatTurn[];
+  currentTime: number;
+  selectedBox?: NormalizedBox | null;
+  referenceImages?: ReviewAiReferenceImage[];
+  project: ReviewEditableProject;
+  cut_segments: CutSegmentItem[];
+  beauty_params?: TeacherBeautyParams | null;
+}
+
+export interface ReviewAiEditResult {
+  ok: boolean;
+  reply: string;
+  summary?: string;
+  appliedCount: number;
+  /** 本轮 AI 改动最早出现的秒数，供左侧播放器自动跳转定位给用户看 */
+  firstChangedTime?: number;
+  project: ReviewEditableProject;
+  cut_segments: CutSegmentItem[];
+  beauty_params?: TeacherBeautyParams | null;
+}
+
+export interface PreviewCoverCutoutInput {
+  candidate_id: string;
+  video_path?: string;
+  selectedFrameFile?: string;
+  portraitId?: string;
+  beautyStrength?: number;
+}
+
+export interface PreviewCoverCutoutResult {
+  ok: boolean;
+  cutoutUrl: string;
+  portraitWarning?: string;
+}
+
+export interface ApplyJianyingBeautyInput {
+  candidate_id: string;
+  video_path?: string;
+  teacher_name?: string;
+  beauty_params: TeacherBeautyParams;
+  project: ReviewEditableProject;
+  cut_segments?: CutSegmentItem[];
+}
+
+export interface JianyingBeautyJobStatus {
+  ok: boolean;
+  candidate_id: string;
+  mode: "local_mcp" | "remote_queue" | "unavailable";
+  status: "idle" | "queued" | "running" | "done" | "failed" | "needs_upgrade";
+  message: string;
+  updated_at?: string;
+  job_id?: string;
+}
+
+export interface BeautyWorkerState {
+  enabled: boolean;
+  mcpInstalled: boolean;
+  jianyingInstalled: boolean;
+  busy: boolean;
+  lastMessage?: string;
+  processedCount: number;
 }
 
 export interface RerenderReviewClipResult {
@@ -325,6 +496,7 @@ export interface RerenderReviewClipResult {
 
 export interface RerenderReviewCoversInput extends PortraitControls {
   candidate_id: string;
+  video_path?: string;
   mainHeadline: string;
   subHeadline: string;
   beautyStrength: number;

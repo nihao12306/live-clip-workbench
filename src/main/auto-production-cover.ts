@@ -51,10 +51,17 @@ export async function pickBestSpeakerFrame(input: {
   totalDurationSec: number;
   workDir: string;
   saveCandidatesDir?: string;
+  framingPreset?: string;
 }): Promise<{ bestPath: string; candidatePaths: string[] }> {
-  const { ffmpegBin, videoPath, totalDurationSec, workDir, saveCandidatesDir } = input;
+  const { ffmpegBin, videoPath, totalDurationSec, workDir, saveCandidatesDir, framingPreset } = input;
   const candDir = saveCandidatesDir || path.join(workDir, "cover_candidates");
   fs.mkdirSync(candDir, { recursive: true });
+
+  // Trim giant top livestream posters on 9:16 sources so every candidate frame clearly shows the speaker's face & expression!
+  const faceCropFilter =
+    framingPreset === "clean_full"
+      ? "thumbnail=n=8"
+      : "thumbnail=n=8,crop=iw:if(gt(ih\\,iw*1.4)\\,round(ih*0.58/2)*2\\,ih):0:if(gt(ih\\,iw*1.4)\\,round(ih*0.42/2)*2\\,0)";
 
   const lo = Math.max(0.8, totalDurationSec * 0.12);
   const hi = Math.max(lo + 0.5, totalDurationSec * 0.85);
@@ -78,7 +85,7 @@ export async function pickBestSpeakerFrame(input: {
           "-t",
           "0.35",
           "-vf",
-          "thumbnail=n=8",
+          faceCropFilter,
           "-frames:v",
           "1",
           "-q:v",
@@ -570,6 +577,7 @@ export function buildRouteACoverHtml(input: CoverAdjustments & {
 
 export interface RenderRouteACoversResult {
   cutoutPath: string;
+  outlinedPath: string;
   portraitSource: "auto" | "library" | "local";
   portraitComplete: boolean;
   portraitWarning?: string;
@@ -623,6 +631,7 @@ export async function renderRouteACovers(input: CoverAdjustments & {
       totalDurationSec: input.totalDurationSec,
       workDir: input.workDir,
       saveCandidatesDir: input.saveCandidatesDir,
+      framingPreset: input.framingPreset,
     });
     bestFramePath = picked.bestPath;
     candidatePaths = picked.candidatePaths;
@@ -752,7 +761,7 @@ export async function renderRouteACovers(input: CoverAdjustments & {
 
   return {
     usedPersonCutout: true,
-    cutoutPath, portraitSource, portraitComplete: info.complete && !(portraitSource === "auto" && info.redPoster), portraitWarning,
+    cutoutPath, outlinedPath: outlined, portraitSource, portraitComplete: info.complete && !(portraitSource === "auto" && info.redPoster), portraitWarning,
     sourceFramePath: bestFramePath,
     candidatePaths,
     backdropUsed: pickedBackdrop.backdrop,

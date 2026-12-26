@@ -163,10 +163,37 @@ export function parseWindowsNetUseOutput(output: string): string | null {
   return null;
 }
 
+export function isPrivateLanIp(host: string): boolean {
+  const h = String(host || "").trim();
+  return (
+    /^192\.168\.\d{1,3}\.\d{1,3}$/.test(h) ||
+    /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) ||
+    /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(h)
+  );
+}
+
+/**
+ * Extracts outbound interface name (e.g. `en0`, `utun8`) from macOS `route -n get <host>` output.
+ */
+export function parseMacRouteInterface(routeOutput: string): string | null {
+  const m = /^\s*interface:\s*(\S+)/m.exec(String(routeOutput || ""));
+  return m?.[1]?.trim() || null;
+}
+
+export interface PathAccessResult {
+  readable: boolean;
+  writable: boolean;
+  hung?: boolean;
+}
+
 export interface ShareStorageDeps {
   platform: NodeJS.Platform;
-  checkPathAccess: (dirPath: string, requireWrite: boolean) => { readable: boolean; writable: boolean };
+  checkPathAccess: (
+    dirPath: string,
+    requireWrite: boolean,
+  ) => PathAccessResult | Promise<PathAccessResult>;
   probeTcpPort: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  detectVpnRouteHijack: (host: string) => Promise<string | null>;
   execCommand: (
     file: string,
     args: string[],
@@ -175,30 +202,61 @@ export interface ShareStorageDeps {
   now: () => number;
 }
 
-function defaultCheckPathAccess(
+/**
+ * Non-blocking isolated directory probe!
+ * On macOS/Linux, runs `/bin/ls` in a short-lived child process with a hard 2.5s timeout so a
+ * kernel-frozen zombie SMB mount NEVER blocks Electron's main thread or libuv's threadpool.
+ */
+async function defaultCheckPathAccess(
   dirPath: string,
   requireWrite: boolean,
-): { readable: boolean; writable: boolean } {
-  try {
-    if (!dirPath || !fs.existsSync(dirPath)) {
+): Promise<PathAccessResult> {
+  if (!dirPath) return { readable: false, writable: false };
+
+  if (process.platform !== "win32") {
+    try {
+      await execFileAsync("/bin/ls", ["-1", "-A", dirPath], {
+        timeout: 2_500,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+    } catch (err: any) {
+      if (err?.killed || err?.signal === "SIGTERM" || err?.code === "ETIMEDOUT") {
+        return { readable: false, writable: false, hung: true };
+      }
       return { readable: false, writable: false };
     }
-    const stat = fs.statSync(dirPath);
-    if (!stat.isDirectory()) return { readable: false, writable: false };
-    // readdirSync forces SMB/mapped drive I/O verification (existsSync can succeed on stale mounts)
-    fs.readdirSync(dirPath);
     if (!requireWrite) {
       return { readable: true, writable: true };
     }
     try {
-      fs.accessSync(dirPath, fs.constants.W_OK);
+      await execFileAsync("/bin/test", ["-w", dirPath], { timeout: 1_500 });
       return { readable: true, writable: true };
     } catch {
       return { readable: true, writable: false };
     }
-  } catch {
-    return { readable: false, writable: false };
   }
+
+  // Windows: async readdir raced against 2.5s timeout so offline mapped drives never freeze the UI
+  const checkWin = async (): Promise<PathAccessResult> => {
+    try {
+      await fs.promises.readdir(dirPath);
+      if (!requireWrite) return { readable: true, writable: true };
+      try {
+        await fs.promises.access(dirPath, fs.constants.W_OK);
+        return { readable: true, writable: true };
+      } catch {
+        return { readable: true, writable: false };
+      }
+    } catch {
+      return { readable: false, writable: false };
+    }
+  };
+  return Promise.race([
+    checkWin(),
+    new Promise<PathAccessResult>((resolve) =>
+      setTimeout(() => resolve({ readable: false, writable: false, hung: true }), 2_500),
+    ),
+  ]);
 }
 
 function defaultProbeTcpPort(host: string, port: number, timeoutMs: number): Promise<boolean> {
@@ -244,17 +302,32 @@ export class ShareStorageService {
   private inFlight: Promise<ShareConnectionStatus> | null = null;
   private lastFailedAt = 0;
   private lastFailedStatus: ShareConnectionStatus | null = null;
+  private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private readonly failureCooldownMs = 10_000;
 
   constructor(
     private readonly settings: SettingsService,
     deps?: Partial<ShareStorageDeps>,
   ) {
+    const platform = deps?.platform ?? process.platform;
+    const execCommand = deps?.execCommand ?? defaultExecCommand;
     this.deps = {
-      platform: deps?.platform ?? process.platform,
+      platform,
       checkPathAccess: deps?.checkPathAccess ?? defaultCheckPathAccess,
       probeTcpPort: deps?.probeTcpPort ?? defaultProbeTcpPort,
-      execCommand: deps?.execCommand ?? defaultExecCommand,
+      detectVpnRouteHijack:
+        deps?.detectVpnRouteHijack ??
+        (async (host: string) => {
+          if (platform !== "darwin" || !isPrivateLanIp(host)) return null;
+          try {
+            const { stdout } = await defaultExecCommand("route", ["-n", "get", host], 1_500);
+            const iface = parseMacRouteInterface(stdout);
+            return iface && /^utun\d+$/i.test(iface) ? iface : null;
+          } catch {
+            return null;
+          }
+        }),
+      execCommand,
       now: deps?.now ?? (() => Date.now()),
     };
   }
@@ -293,6 +366,34 @@ export class ShareStorageService {
 
   async getStatus(): Promise<ShareConnectionStatus> {
     return this.ensureConnected({ allowReconnect: false });
+  }
+
+  /** Lightweight non-blocking heartbeat (every 90s) that NEVER freezes on zombie SMB mounts. */
+  startKeepAlive(intervalMs = 90_000): void {
+    this.stopKeepAlive();
+    this.keepAliveTimer = setInterval(() => {
+      const rootPath = String(this.settings.get().clipShareRootPath ?? "").trim();
+      if (!rootPath) return;
+      void this.ensureConnected({ allowReconnect: true, force: false }).catch(() => undefined);
+    }, intervalMs);
+    this.keepAliveTimer.unref?.();
+  }
+
+  /** Fast 5ms macOS route check: detects when Shadowrocket / Clash TUN (`utun*`) hijacks a private LAN IP. */
+  private async detectMacVpnHijack(host: string): Promise<string | null> {
+    if (this.deps.platform !== "darwin" || !isPrivateLanIp(host)) return null;
+    try {
+      return await this.deps.detectVpnRouteHijack(host);
+    } catch {
+      return null;
+    }
+  }
+
+  stopKeepAlive(): void {
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
   }
 
   async reconnect(remoteUrlOverride?: string): Promise<ShareConnectionStatus> {
@@ -353,15 +454,39 @@ export class ShareStorageService {
       };
     }
 
-    // 1. Check current directory health directly first.
-    const direct = this.deps.checkPathAccess(rootPath, Boolean(options.requireWrite));
+    // 0. Instant macOS VPN/TUN hijack guard (5ms): BEFORE touching `/Volumes/...`!
+    // Prevents zombie kernel SMB mounts hijacked by Shadowrocket/Clash `utun*` from freezing the UI!
+    let candidateRemote = remoteUrl;
+    if (!candidateRemote && this.deps.platform === "darwin" && rootPath.startsWith("/Volumes/")) {
+      const detected = await this.detectRemoteUrl(rootPath);
+      if (detected) candidateRemote = detected;
+    }
+    const candidateParsed = candidateRemote ? parseShareRemoteUrl(candidateRemote, this.deps.platform) : null;
+    if (candidateParsed && this.deps.platform === "darwin") {
+      const hijackedIface = await this.detectMacVpnHijack(candidateParsed.host);
+      if (hijackedIface) {
+        const status: ShareConnectionStatus = {
+          configured: true,
+          connected: false,
+          rootPath,
+          remoteUrl: candidateRemote,
+          reasonCode: "unreachable",
+          message: `共享盘主机 ${candidateParsed.host} 正被代理虚拟网卡（${hijackedIface}）拦截导致假死；请在 Shadowrocket/代理软件里把 192.168.0.0/16 设为直连（或关掉增强/TUN 模式）后点「重新连接」。`,
+        };
+        this.recordFailure(status);
+        return status;
+      }
+    }
+
+    // 1. Non-blocking isolated path health check (2.5s hard cap, NEVER freezes main thread!).
+    const direct = await this.deps.checkPathAccess(rootPath, Boolean(options.requireWrite));
     if (direct.readable) {
       this.lastFailedAt = 0;
       this.lastFailedStatus = null;
 
       // Opportunistically auto-fill remoteUrl if not saved yet so future reconnects are zero-config.
       if (!remoteUrl) {
-        const detected = await this.detectRemoteUrl(rootPath);
+        const detected = candidateRemote || (await this.detectRemoteUrl(rootPath));
         if (detected) {
           remoteUrl = detected;
           try {
@@ -396,6 +521,8 @@ export class ShareStorageService {
     // If rootPath itself is a Windows UNC path (\\host\share\...), we can derive remoteUrl automatically.
     if (!remoteUrl && /^\\\\[^\\]+\\[^\\]+/.test(rootPath)) {
       remoteUrl = sanitizeShareRemoteUrlForStorage(rootPath);
+    } else if (!remoteUrl && candidateRemote) {
+      remoteUrl = candidateRemote;
     }
 
     if (!options.allowReconnect) {
@@ -404,10 +531,12 @@ export class ShareStorageService {
         connected: false,
         rootPath,
         remoteUrl,
-        reasonCode: "mount_failed",
-        message: remoteUrl
-          ? "共享盘当前未连接，点击「重新连接」或刷新排期时将自动重连。"
-          : "未检测到共享盘目录（可能因电脑休眠已断开），请在「本地设置」填写共享盘网络地址以开启自动重连。",
+        reasonCode: direct.hung ? "unreachable" : "mount_failed",
+        message: direct.hung
+          ? "共享盘当前处于挂起无响应状态（常见于代理拦截或休眠断网），点「重新连接」将自动清理旧挂载并重连。"
+          : remoteUrl
+            ? "共享盘当前未连接，点击「重新连接」或刷新排期时将自动重连。"
+            : "未检测到共享盘目录（可能因电脑休眠已断开），请在「本地设置」填写共享盘网络地址以开启自动重连。",
       };
     }
 
@@ -463,10 +592,13 @@ export class ShareStorageService {
       return status;
     }
 
-    // 3. Host is reachable — attempt OS-native silent reconnect using Keychain / Windows Credential Manager.
+    // 3. Host is reachable — if previous mount was zombie-hung on macOS, force-eject it cleanly first!
     let mountErrorText = "";
     try {
       if (this.deps.platform === "darwin") {
+        if (direct.hung && rootPath.startsWith("/Volumes/")) {
+          await this.deps.execCommand("diskutil", ["unmount", "force", rootPath], 4_000).catch(() => undefined);
+        }
         await this.deps.execCommand(
           "osascript",
           ["-e", `mount volume "${parsed.macSmbUrl}"`],
@@ -486,7 +618,7 @@ export class ShareStorageService {
     }
 
     // 4. Re-check path accessibility after mount attempt.
-    const after = this.deps.checkPathAccess(rootPath, Boolean(options.requireWrite));
+    const after = await this.deps.checkPathAccess(rootPath, Boolean(options.requireWrite));
     if (after.readable) {
       this.lastFailedAt = 0;
       this.lastFailedStatus = null;

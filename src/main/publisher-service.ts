@@ -542,7 +542,12 @@ export class PublisherService {
     const currentSettings = this.settings.get();
     const shareRootPath = String(currentSettings.clipShareRootPath ?? "").trim();
     const shareRemoteUrl = String(currentSettings.clipShareRemoteUrl ?? "").trim();
-    const shareRootExists = Boolean(shareRootPath && fs.existsSync(shareRootPath));
+    const shareRootExists = Boolean(
+      shareRootPath &&
+        (this.shareStorage
+          ? this.lastShareStatus?.connected === true
+          : fs.existsSync(shareRootPath)),
+    );
     const state = this.store.load();
     const browserData = this.browsers.snapshot();
 
@@ -701,7 +706,12 @@ export class PublisherService {
         });
       }
       const shareRootPath = this.getShareRootPath();
-      const shareRootExists = Boolean(shareRootPath && fs.existsSync(shareRootPath));
+      const shareRootExists = Boolean(
+        shareRootPath &&
+          (this.shareStorage
+            ? this.lastShareStatus?.connected === true
+            : fs.existsSync(shareRootPath)),
+      );
       const items: SchedulePublishItem[] = [];
 
       for (const row of records) {

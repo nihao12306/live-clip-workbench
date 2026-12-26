@@ -12,6 +12,19 @@ const MEDIA_MIME_TYPES: Record<string, string> = {
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",
   ".m4a": "audio/mp4",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".woff2": "font/woff2",
+  ".js": "application/javascript; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".binarypb": "application/octet-stream",
+  ".data": "application/octet-stream",
+  ".tflite": "application/octet-stream",
 };
 
 function getMediaMimeType(filePath: string): string {
@@ -33,6 +46,8 @@ export class LocalMediaServer {
   private readonly token = crypto.randomBytes(16).toString("hex");
   private readonly idToPath = new Map<string, string>();
   private readonly pathToId = new Map<string, string>();
+  private readonly dirIdToPath = new Map<string, string>();
+  private readonly dirPathToId = new Map<string, string>();
   private startPromise: Promise<number> | null = null;
 
   async ensureStarted(): Promise<number> {
@@ -75,6 +90,21 @@ export class LocalMediaServer {
     }
     const ext = path.extname(resolved).toLowerCase() || ".mp4";
     return `http://127.0.0.1:${port}/media/${id}${ext}?token=${this.token}`;
+  }
+
+  async registerDirectoryUrl(dirPath: string): Promise<{ baseUrl: string; token: string }> {
+    const port = await this.ensureStarted();
+    const resolved = path.resolve(dirPath);
+    let id = this.dirPathToId.get(resolved);
+    if (!id) {
+      id = crypto.createHash("sha256").update(`dir:${resolved}`).digest("hex").slice(0, 16);
+      this.dirPathToId.set(resolved, id);
+      this.dirIdToPath.set(id, resolved);
+    }
+    return {
+      baseUrl: `http://127.0.0.1:${port}/dir/${id}`,
+      token: this.token,
+    };
   }
 
   async close(): Promise<void> {
@@ -120,9 +150,31 @@ export class LocalMediaServer {
       return;
     }
 
+    let filePath: string | undefined;
     const match = /^\/media\/([a-f0-9]{20})(?:\.[a-z0-9]+)?$/i.exec(parsed.pathname);
-    const fileId = match?.[1];
-    const filePath = fileId ? this.idToPath.get(fileId) : undefined;
+    if (match?.[1]) {
+      filePath = this.idToPath.get(match[1]);
+    } else {
+      const dirMatch = /^\/dir\/([a-f0-9]{16})\/(.+)$/i.exec(parsed.pathname);
+      if (dirMatch?.[1] && dirMatch[2]) {
+        const rootDir = this.dirIdToPath.get(dirMatch[1]);
+        if (rootDir) {
+          let relDecoded = "";
+          try {
+            relDecoded = decodeURIComponent(dirMatch[2]);
+          } catch {
+            relDecoded = "";
+          }
+          if (relDecoded && !relDecoded.includes("\0")) {
+            const candidate = path.resolve(rootDir, relDecoded);
+            const rel = path.relative(rootDir, candidate);
+            if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+              filePath = candidate;
+            }
+          }
+        }
+      }
+    }
     if (!filePath) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not Found");

@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import type { AppSettings } from "../src/shared/types";
 import type { SettingsService } from "../src/main/settings";
 import {
+  isPrivateLanIp,
   parseMacOsMountOutput,
+  parseMacRouteInterface,
   parseShareRemoteUrl,
   parseWindowsNetUseOutput,
   sanitizeShareRemoteUrlForStorage,
@@ -95,6 +97,7 @@ describe("ShareStorageService", () => {
     const share = new ShareStorageService(settings, {
       platform: "darwin",
       checkPathAccess: () => ({ readable: true, writable: true }),
+      detectVpnRouteHijack: async () => null,
       execCommand: vi.fn(async () => ({
         stdout: "//apple@192.168.12.2/%E5%88%87%E7%89%87 on /Volumes/切片 (smbfs, nodev)",
         stderr: "",
@@ -115,6 +118,7 @@ describe("ShareStorageService", () => {
     const share = new ShareStorageService(settings, {
       platform: "darwin",
       checkPathAccess: () => ({ readable: false, writable: false }),
+      detectVpnRouteHijack: async () => null,
       probeTcpPort: vi.fn(async () => false),
       execCommand: execSpy,
     });
@@ -142,6 +146,7 @@ describe("ShareStorageService", () => {
     const share = new ShareStorageService(settings, {
       platform: "darwin",
       checkPathAccess: () => ({ readable: mounted, writable: mounted }),
+      detectVpnRouteHijack: async () => null,
       probeTcpPort: vi.fn(async () => true),
       execCommand: execSpy,
     });
@@ -191,6 +196,7 @@ describe("ShareStorageService", () => {
     const share = new ShareStorageService(settings, {
       platform: "darwin",
       checkPathAccess: () => ({ readable: false, writable: false }),
+      detectVpnRouteHijack: async () => null,
       probeTcpPort: vi.fn(async () => true),
       execCommand: vi.fn(async () => {
         throw new Error('0:66: execution error: 发生“-5014”类型错误。 (-5014)');
@@ -212,6 +218,7 @@ describe("ShareStorageService", () => {
     const share = new ShareStorageService(settings, {
       platform: "darwin",
       checkPathAccess: () => ({ readable: false, writable: false }),
+      detectVpnRouteHijack: async () => null,
       probeTcpPort: vi.fn(async () => true),
       execCommand: vi.fn(async () => {
         throw new Error("Command failed: timed out waiting for authentication");
@@ -232,11 +239,66 @@ describe("ShareStorageService", () => {
     const share = new ShareStorageService(settings, {
       platform: "darwin",
       checkPathAccess: () => ({ readable: true, writable: false }),
+      detectVpnRouteHijack: async () => null,
     });
 
     const res = await share.ensureConnected({ allowReconnect: true, requireWrite: true });
     expect(res.connected).toBe(false);
     expect(res.reasonCode).toBe("permission_denied");
     expect(res.message).toContain("写入权限");
+  });
+
+  it("short-circuits immediately BEFORE touching /Volumes when macOS route shows utun VPN hijack", async () => {
+    expect(isPrivateLanIp("192.168.12.2")).toBe(true);
+    expect(isPrivateLanIp("8.8.8.8")).toBe(false);
+    expect(parseMacRouteInterface("   route to: 192.168.12.2\n  interface: utun8\n")).toBe("utun8");
+
+    const { service: settings } = createFakeSettings({
+      clipShareRootPath: "/Volumes/切片",
+      clipShareRemoteUrl: "smb://administrator@192.168.12.2/切片",
+    });
+    const pathSpy = vi.fn(() => ({ readable: true, writable: true }));
+    const share = new ShareStorageService(settings, {
+      platform: "darwin",
+      checkPathAccess: pathSpy,
+      detectVpnRouteHijack: async () => "utun8",
+    });
+
+    const res = await share.ensureConnected({ allowReconnect: true });
+    expect(res.connected).toBe(false);
+    expect(res.reasonCode).toBe("unreachable");
+    expect(res.message).toContain("utun8");
+    expect(res.message).toContain("192.168.0.0/16");
+    // Must NEVER call checkPathAccess when utun is hijacking LAN IP!
+    expect(pathSpy).not.toHaveBeenCalled();
+  });
+
+  it("force-unmounts a zombie-hung macOS SMB mount before remounting cleanly", async () => {
+    const { service: settings } = createFakeSettings({
+      clipShareRootPath: "/Volumes/切片",
+      clipShareRemoteUrl: "smb://apple@192.168.12.2/切片",
+    });
+    let remounted = false;
+    const execSpy = vi.fn(async (file: string, args: string[]) => {
+      if (file === "route") return { stdout: "  interface: en0\n", stderr: "" };
+      if (file === "osascript" && args[1]?.includes("mount volume")) remounted = true;
+      return { stdout: "", stderr: "" };
+    });
+    const share = new ShareStorageService(settings, {
+      platform: "darwin",
+      checkPathAccess: () => (remounted ? { readable: true, writable: true } : { readable: false, writable: false, hung: true }),
+      detectVpnRouteHijack: async () => null,
+      probeTcpPort: vi.fn(async () => true),
+      execCommand: execSpy,
+    });
+
+    const res = await share.ensureConnected({ allowReconnect: true, force: true });
+    expect(res.connected).toBe(true);
+    expect(execSpy).toHaveBeenCalledWith("diskutil", ["unmount", "force", "/Volumes/切片"], 4_000);
+    expect(execSpy).toHaveBeenCalledWith(
+      "osascript",
+      ["-e", 'mount volume "smb://apple@192.168.12.2/%E5%88%87%E7%89%87"'],
+      6_500,
+    );
   });
 });

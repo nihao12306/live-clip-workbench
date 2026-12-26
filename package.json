@@ -1,6 +1,6 @@
 {
   "name": "live-clip-workbench",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "author": "tjxf <tjxf@users.noreply.github.com>",
   "description": "本地直播回放智能切片桌面工作台",
@@ -27,6 +27,7 @@
     "zod": "^4.0.14"
   },
   "devDependencies": {
+    "@mediapipe/face_mesh": "0.4.1633559619",
     "@mediapipe/selfie_segmentation": "0.1.1675465747",
     "@types/archiver": "^6.0.3",
     "@types/node": "^22.17.0",
@@ -58,6 +59,17 @@
       "package.json"
     ],
     "extraResources": [
+      {
+        "from": "node_modules/@mediapipe/face_mesh",
+        "to": "live-clip-assets/face_mesh",
+        "filter": [
+          "*.js",
+          "*.binarypb",
+          "*.wasm",
+          "*.data",
+          "package.json"
+        ]
+      },
       {
         "from": "node_modules/@mediapipe/selfie_segmentation",
         "to": "live-clip-assets/selfie",
@@ -110,7 +122,12 @@
         "zip"
       ],
       "category": "public.app-category.video",
-      "artifactName": "live-clip-workbench-${version}-mac-${arch}.${ext}"
+      "artifactName": "live-clip-workbench-${version}-mac-${arch}.${ext}",
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "直播切片工作台需要连接局域网共享存储主机（如 192.168.12.2）以读取和保存切片成片。",
+        "NSNetworkVolumesUsageDescription": "直播切片工作台需要读写已挂载的网络共享盘（如 /Volumes/切片）以存取成片、封面与素材库。",
+        "NSRemovableVolumesUsageDescription": "直播切片工作台需要访问外接存储卷中的视频与素材文件。"
+      }
     },
     "nsis": {
       "oneClick": false,

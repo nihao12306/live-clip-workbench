@@ -59,6 +59,8 @@ export type TextClip = TextEdit & {
   confirmedFinal?: TextFinalVersion;
   finalHistory?: TextFinalVersion[];
   lastExport?: { edit: TextEdit; teacher: string; savedAt: string; documentId: string };
+  producedAt?: string;
+  producedDir?: string;
   review?: TextReview;
   initialEdit?: TextEdit;
   learning?: { edit: TextEdit; teacher: string; exportedAt: string };

@@ -231,8 +231,8 @@ jobs:
           $app = Get-ChildItem -LiteralPath $installed -Filter '*.exe' -File | Where-Object Name -NotLike 'Uninstall*' | Select-Object -First 1
           if (-not $app) { throw 'Installed application not found' }
           $assets = Join-Path $app.Directory.FullName 'resources\live-clip-assets'
-          foreach ($file in @('MediaPipe-LICENSE.txt','selfie\selfie_segmentation.tflite','selfie\selfie_segmentation.binarypb','selfie\selfie_segmentation.js','selfie\selfie_segmentation_solution_simd_wasm_bin.wasm','selfie\selfie_segmentation_solution_wasm_bin.wasm')) {
-            if ((Get-Item -LiteralPath (Join-Path $assets $file)).Length -lt 100) { throw "Missing offline segmentation asset $file" }
+          foreach ($file in @('MediaPipe-LICENSE.txt','selfie\selfie_segmentation.tflite','selfie\selfie_segmentation.binarypb','selfie\selfie_segmentation.js','selfie\selfie_segmentation_solution_simd_wasm_bin.wasm','selfie\selfie_segmentation_solution_wasm_bin.wasm','face_mesh\face_mesh.js','face_mesh\face_mesh.binarypb','face_mesh\face_mesh_solution_packed_assets.data','face_mesh\face_mesh_solution_simd_wasm_bin.wasm','face_mesh\face_mesh_solution_wasm_bin.wasm')) {
+            if ((Get-Item -LiteralPath (Join-Path $assets $file)).Length -lt 100) { throw "Missing offline MediaPipe asset $file" }
           }
           $stdout = Join-Path $env:RUNNER_TEMP 'workbench-stdout.log'
           $stderr = Join-Path $env:RUNNER_TEMP 'workbench-stderr.log'

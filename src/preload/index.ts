@@ -166,6 +166,12 @@ const api: WorkbenchApi = {
   storeReviewPortrait: id => ipcRenderer.invoke("review:store-portrait", id),
   rerenderReviewClip: (input) => ipcRenderer.invoke("review:rerender-clip", input),
   rerenderReviewCovers: (input) => ipcRenderer.invoke("review:rerender-covers", input),
+  aiEditReviewClip: (input) => ipcRenderer.invoke("review:ai-edit", input),
+  previewCoverCutout: (input) => ipcRenderer.invoke("review:preview-cover-cutout", input),
+  applyJianyingBeauty: (input) => ipcRenderer.invoke("review:apply-jianying-beauty", input),
+  pollJianyingBeautyStatus: (candidateId) => ipcRenderer.invoke("review:poll-beauty-status", candidateId),
+  getBeautyWorkerState: () => ipcRenderer.invoke("review:beauty-worker-state"),
+  setBeautyWorkerEnabled: (enabled) => ipcRenderer.invoke("review:set-beauty-worker", enabled),
   revealFileInFinder: (filePath) => ipcRenderer.invoke("shell:reveal-file", filePath),
 };
 

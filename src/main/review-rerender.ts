@@ -5,9 +5,10 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type {
   CutSegmentItem,
+  PortraitControls,
+  TeacherBeautyParams,
   VisualAnnotationItem,
 } from "../shared/jianying-review";
-import type { PortraitControls } from "../shared/jianying-review";
 import { renderRouteACovers } from "./auto-production-cover";
 import {
   pickHardwareVideoEncoderArgs,
@@ -68,7 +69,7 @@ export function parseNaturalLanguageMosaicAnnotations(
   for (const note of annotations) {
     if (!note.box) continue;
     const txt = String(note.comment || "").trim();
-    if (!/(?:打码|马赛克|遮挡|遮住|模糊|虚化|盖住|抹掉|隐去|涂掉)/.test(txt)) {
+    if (!/(?:打码|马赛克|遮挡|遮住|挡住|模糊|虚化|盖住|抹掉|隐去|涂掉|糊掉|去掉|消掉|删掉|不要|贴片|打细|细码|粗码)/.test(txt)) {
       continue;
     }
 
@@ -80,22 +81,21 @@ export function parseNaturalLanguageMosaicAnnotations(
     }
 
     const mode: MosaicBoxFilter["mode"] =
-      /(?:模糊|虚化|高斯)/.test(txt) && !/(?:马赛克|像素|打码)/.test(txt)
+      /(?:模糊|虚化|高斯|糊掉)/.test(txt) && !/(?:马赛克|像素|打码|细码|粗码)/.test(txt)
         ? "blur"
         : "mosaic";
 
-    const isWholeVideo = /(?:全篇|全程|一直|整个视频|全片|始终|全部|从头到尾)/.test(txt);
+    // Default to WHOLE VIDEO for box-out annotations (livestream banners are static!),
+    // only restricting to a time window if the user explicitly specifies a range or "仅这里/这几秒".
     let startSec: number | undefined;
     let endSec: number | undefined;
-    if (!isWholeVideo) {
-      const rangeMatch = /(\d+(?:\.\d+)?)\s*秒?\s*(?:到|-|~|至)\s*(\d+(?:\.\d+)?)\s*秒?/.exec(txt);
-      if (rangeMatch) {
-        startSec = Math.max(0, Number(rangeMatch[1]));
-        endSec = Math.min(durationSec, Number(rangeMatch[2]));
-      } else {
-        startSec = Math.max(0, note.t - 1.5);
-        endSec = Math.min(durationSec, note.t + 3.5);
-      }
+    const rangeMatch = /(\d+(?:\.\d+)?)\s*秒?\s*(?:到|-|~|至)\s*(\d+(?:\.\d+)?)\s*秒?/.exec(txt);
+    if (rangeMatch) {
+      startSec = Math.max(0, Number(rangeMatch[1]));
+      endSec = Math.min(durationSec, Number(rangeMatch[2]));
+    } else if (/(?:仅这里|仅这段|这几秒|这一会儿|当前这句)/.test(txt)) {
+      startSec = Math.max(0, note.t - 1.5);
+      endSec = Math.min(durationSec, note.t + 3.5);
     }
 
     filters.push({
@@ -433,6 +433,7 @@ export async function rerenderReviewClipInPlace(input: {
   projectData: LiveClipProjectData;
   cutSegments: CutSegmentItem[];
   annotations: VisualAnnotationItem[];
+  beautyParams?: Partial<TeacherBeautyParams> | null;
   ffmpegBin: string;
   ffprobeBin: string;
   shareRootPath?: string;
@@ -447,8 +448,14 @@ export async function rerenderReviewClipInPlace(input: {
   const t0 = Date.now();
   const clipDir = path.dirname(input.clipVideoPath);
   const editableDir = path.join(clipDir, "_editable");
+  const jianyingBeautyBasePath = path.join(editableDir, "base_beauty.mp4");
   const cleanBasePath = path.join(editableDir, "base_clean.mp4");
-  const sourceBase = fs.existsSync(cleanBasePath) ? cleanBasePath : input.clipVideoPath;
+  // Prefer Jianying native GPU-beautified base when available; otherwise crisp original clean base!
+  const sourceBase = fs.existsSync(jianyingBeautyBasePath)
+    ? jianyingBeautyBasePath
+    : fs.existsSync(cleanBasePath)
+      ? cleanBasePath
+      : input.clipVideoPath;
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "live-clip-review-rerender-"));
   const browser = await launchCrossPlatformChromium();
@@ -489,13 +496,42 @@ export async function rerenderReviewClipInPlace(input: {
       };
     }
 
-    const mosaicBoxes = parseNaturalLanguageMosaicAnnotations(
+    const parsedFromAnnotations = parseNaturalLanguageMosaicAnnotations(
       input.annotations,
       effectiveProject.duration,
     );
+    // Keep all persisted mosaicBoxes in the project AND merge any newly parsed annotation mosaics!
+    const persistedBoxes: MosaicBoxFilter[] = Array.isArray(effectiveProject.mosaicBoxes)
+      ? effectiveProject.mosaicBoxes.filter(
+          (b) => b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.w) && Number.isFinite(b.h),
+        )
+      : [];
+    const mosaicBoxes: MosaicBoxFilter[] = [...persistedBoxes];
+    for (const nb of parsedFromAnnotations) {
+      const dup = mosaicBoxes.some(
+        (ex) =>
+          Math.abs(ex.x - nb.x) < 0.02 &&
+          Math.abs(ex.y - nb.y) < 0.02 &&
+          Math.abs(ex.w - nb.w) < 0.02 &&
+          Math.abs(ex.h - nb.h) < 0.02 &&
+          ex.mode === nb.mode &&
+          ex.strength === nb.strength,
+      );
+      if (!dup) mosaicBoxes.push(nb);
+    }
+
+    const effectiveBeautyParams =
+      input.beautyParams !== undefined ? input.beautyParams : effectiveProject.beautyParams;
+
+    effectiveProject = {
+      ...effectiveProject,
+      mosaicBoxes,
+      beautyParams: effectiveBeautyParams ?? null,
+    };
 
     const outWorkMp4 = path.join(workDir, "rerendered.mp4");
     try {
+      // Zero laggy browser/FFmpeg fake beauty! Real beauty comes from Jianying MCP (`_editable/base_beauty.mp4`).
       await renderFromLiveClipProject({
         browser,
         ffmpegBin: input.ffmpegBin,
@@ -506,6 +542,7 @@ export async function rerenderReviewClipInPlace(input: {
         outputMp4Path: outWorkMp4,
         shareRootPath: input.shareRootPath,
         mosaicBoxes,
+        beautyFilter: null,
         enableSfx: true,
       });
     } finally {
@@ -633,6 +670,11 @@ export async function rerenderReviewCoversInPlace(input: {
     const personFile = path.join(editableDir, "person.png");
     await fs.promises.copyFile(coverRes.cutoutPath, personFile + ".tmp");
     await fs.promises.rename(personFile + ".tmp", personFile);
+    if (coverRes.outlinedPath && fs.existsSync(coverRes.outlinedPath)) {
+      const outlineFile = path.join(editableDir, "person_outline.png");
+      await fs.promises.copyFile(coverRes.outlinedPath, outlineFile + ".tmp");
+      await fs.promises.rename(outlineFile + ".tmp", outlineFile);
+    }
     const updatedConfig: ReviewCoverConfig = {
       ...input.coverConfig,
       portraitSource: coverRes.portraitSource,

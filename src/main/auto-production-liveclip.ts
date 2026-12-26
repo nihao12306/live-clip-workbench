@@ -17,7 +17,16 @@ import {
   type MotionPresetSpec,
   type SfxAssetItem,
 } from "./asset-library";
-import type { TeacherBeautyParams } from "../shared/jianying-review";
+import type {
+  ReviewCustomLayer,
+  ReviewTierBoard,
+  ReviewVideoPipConfig,
+  TeacherBeautyParams,
+} from "../shared/jianying-review";
+import {
+  buildCustomLayersDocumentHtml,
+  resolveCustomLayerState,
+} from "../shared/custom-visual-layer";
 import type { AutoProductionFramingPreset } from "../shared/publisher";
 import { semanticLines } from "../shared/subtitle-lines";
 import type { TimedSubtitleCue } from "./auto-production-cut";
@@ -130,6 +139,11 @@ export interface LiveClipProjectData {
   title: string[];
   topTitle: LiveClipTopTitleSpec;
   sidebar?: LiveClipSidebarRail;
+  tierBoard?: ReviewTierBoard;
+  customLayers?: ReviewCustomLayer[];
+  videoPip?: ReviewVideoPipConfig | null;
+  mosaicBoxes?: MosaicBoxFilter[];
+  beautyParams?: Partial<TeacherBeautyParams> | null;
   fonts: Record<string, string>;
   logos: Record<string, string>;
   customMotions?: Record<string, { duration: number; from?: Record<string, number>; overshoot?: number; wipeDir?: string }>;
@@ -156,6 +170,7 @@ export interface LiveClipProjectData {
     uy: number;
     us: number;
     highlight: string;
+    tierActive?: number;
     delay: number;
     zoom: number;
     second?: number;
@@ -1129,8 +1144,9 @@ export function defaultTopTitleSpec(main: string, sub: string, blackBandMode: bo
     x: 540,
     yMain: s ? 198 : 245,
     ySub: 306,
-    sizeMain: m.length <= 7 ? 84 : m.length <= 9 ? 74 : 64,
-    sizeSub: s.length <= 7 ? 70 : s.length <= 9 ? 62 : 54,
+    // Fixed unified account standard font sizes (manual slider in Review Studio still preserved!)
+    sizeMain: 84,
+    sizeSub: 64,
     visible: blackBandMode && Boolean(m),
   };
 }
@@ -1490,6 +1506,7 @@ export async function renderFromLiveClipProject(input: {
   outputMp4Path: string;
   shareRootPath?: string;
   mosaicBoxes?: MosaicBoxFilter[];
+  beautyFilter?: string | null;
   enableSfx?: boolean;
   signal?: AbortSignal;
 }): Promise<{ projectData: LiveClipProjectData }> {
@@ -1503,6 +1520,7 @@ export async function renderFromLiveClipProject(input: {
     outputMp4Path,
     shareRootPath,
     mosaicBoxes = [],
+    beautyFilter,
     enableSfx = true,
     signal,
   } = input;
@@ -1576,6 +1594,38 @@ export async function renderFromLiveClipProject(input: {
       res.end(JSON.stringify(renderProj));
       return;
     }
+    if (clean === "/custom-layers.html") {
+      const customHtml = buildCustomLayersDocumentHtml({
+        layers: renderProj.customLayers || [],
+        fontFamily: renderProj.fontFamily || "puhuiti",
+        fontUrls: {
+          puhuiti: fonts.puhuiti ? `/${fonts.puhuiti}` : undefined,
+          douyin: fonts.douyin ? `/${fonts.douyin}` : undefined,
+          caption: fonts.caption ? `/${fonts.caption}` : undefined,
+        },
+        resolveCrestUrl: (rawName: string) => {
+          const canon = normalizeUniversityName(rawName);
+          const resolved = resolveUniversityCrestAsset(canon, { shareRootPath, assetsDir });
+          return resolved ? `/crest/${encodeURIComponent(canon)}.png` : null;
+        },
+        deterministicExport: true,
+      });
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(customHtml);
+      return;
+    }
+    if (clean.startsWith("/crest/") && clean.endsWith(".png")) {
+      const rawName = decodeURIComponent(clean.slice("/crest/".length, -4));
+      const resolved = resolveUniversityCrestAsset(normalizeUniversityName(rawName), { shareRootPath, assetsDir });
+      if (resolved && fs.existsSync(resolved.filePath)) {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        fs.createReadStream(resolved.filePath).pipe(res);
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+      return;
+    }
     const target =
       clean === "/" || clean === "/index.html"
         ? indexHtmlPath
@@ -1603,17 +1653,70 @@ export async function renderFromLiveClipProject(input: {
   const pipMaskPath = path.join(outRender, "pip_mask.png");
   const pipBorderPath = path.join(outRender, "pip_border.png");
 
+  // Optional AI-controlled full-screen backdrop + real live teacher corner PiP window!
+  const customVideoPip =
+    renderProj.videoPip && renderProj.videoPip.enabled
+      ? {
+          backdrop: renderProj.videoPip.backdrop || "flowing_dark",
+          x: Math.max(0.02, Math.min(0.85, Number(renderProj.videoPip.x) || 0.67)),
+          y: Math.max(0.22, Math.min(0.82, Number(renderProj.videoPip.y) || 0.60)),
+          w: Math.max(0.14, Math.min(0.55, Number(renderProj.videoPip.w) || 0.28)),
+          h: Math.max(0.10, Math.min(0.40, Number(renderProj.videoPip.h) || 0.17)),
+          startSec: Math.max(0, Number(renderProj.videoPip.startSec ?? 0)),
+          endSec: Math.min(realDuration, Number(renderProj.videoPip.endSec ?? realDuration)),
+          borderColor: renderProj.videoPip.borderColor || "#F3DF87",
+          borderRadius: Math.max(8, Math.min(48, Number(renderProj.videoPip.borderRadius) || 26)),
+        }
+      : null;
+  const vPipPx = customVideoPip
+    ? {
+        x: Math.max(0, Math.min(1060, Math.round(customVideoPip.x * 1080))),
+        y: Math.max(0, Math.min(1900, Math.round(customVideoPip.y * 1920))),
+        w: Math.max(120, Math.round((customVideoPip.w * 1080) / 2) * 2),
+        h: Math.max(120, Math.round((customVideoPip.h * 1920) / 2) * 2),
+      }
+    : null;
+  const vPipMaskPath = path.join(outRender, "vpip_mask.png");
+  const vPipBorderPath = path.join(outRender, "vpip_border.png");
+
   try {
     const addr = server.address();
     if (!addr || typeof addr === "string") throw new Error("本地渲染服务启动失败");
     const url = `http://127.0.0.1:${addr.port}/?render`;
 
     const page = await browser.newPage();
+    const hasCustomLayers = Array.isArray(renderProj.customLayers) && renderProj.customLayers.length > 0;
+    const customPage = hasCustomLayers
+      ? await browser.newPage({ viewport: { width: 1080, height: 1920 } })
+      : null;
+    const customPngCache = new Map<string, string>();
     try {
       await page.addInitScript({ content: "window.semanticLines = " + semanticLines.toString() +
         "; window.schoolNames = " + JSON.stringify([...listKnownCrestNames(), ...Object.keys(UNIVERSITY_ALIAS_MAP)]) });
       await page.goto(url, { waitUntil: "domcontentloaded" });
       await page.waitForFunction(() => (window as unknown as { ready?: boolean }).ready === true);
+
+      if (customPage) {
+        await customPage.goto(`http://127.0.0.1:${addr.port}/custom-layers.html`, { waitUntil: "load" });
+        await customPage.evaluate(async () => {
+          try {
+            await (document as any).fonts?.ready;
+          } catch {
+            // ignore
+          }
+          const imgs = Array.from(document.querySelectorAll("img"));
+          await Promise.all(
+            imgs.map((img) =>
+              img.complete
+                ? Promise.resolve()
+                : new Promise<void>((r) => {
+                    img.onload = () => r();
+                    img.onerror = () => r();
+                  }),
+            ),
+          );
+        });
+      }
 
       if (pipWindows.length > 0) {
         // Pre-render crisp anti-aliased rounded-corner PiP alpha mask & gold border PNGs once (zero FFmpeg geq overhead!)
@@ -1665,6 +1768,60 @@ export async function renderFromLiveClipProject(input: {
         fs.writeFileSync(pipBorderPath, Buffer.from(pipAssets.borderB64, "base64"));
       }
 
+      if (customVideoPip && vPipPx) {
+        const vPipAssets: { maskB64: string; borderB64: string } = await page.evaluate(
+          ({ pw, ph, r, borderCol }: { pw: number; ph: number; r: number; borderCol: string }) => {
+            const rr = (ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, rad: number) => {
+              const cr = Math.min(rad, w / 2, h / 2);
+              ctx.beginPath();
+              ctx.moveTo(x + cr, y);
+              ctx.lineTo(x + w - cr, y);
+              ctx.quadraticCurveTo(x + w, y, x + w, y + cr);
+              ctx.lineTo(x + w, y + h - cr);
+              ctx.quadraticCurveTo(x + w, y + h, x + w - cr, y + h);
+              ctx.lineTo(x + cr, y + h);
+              ctx.quadraticCurveTo(x, y + h, x, y + h - cr);
+              ctx.lineTo(x, y + cr);
+              ctx.quadraticCurveTo(x, y, x + cr, y);
+              ctx.closePath();
+            };
+            const mc = document.createElement("canvas");
+            mc.width = pw;
+            mc.height = ph;
+            const mctx = mc.getContext("2d")!;
+            mctx.fillStyle = "#000000";
+            mctx.fillRect(0, 0, pw, ph);
+            mctx.fillStyle = "#FFFFFF";
+            rr(mctx, 0, 0, pw, ph, r);
+            mctx.fill();
+
+            const pad = 14;
+            const bc = document.createElement("canvas");
+            bc.width = pw + pad * 2;
+            bc.height = ph + pad * 2;
+            const bctx = bc.getContext("2d")!;
+            bctx.clearRect(0, 0, bc.width, bc.height);
+            bctx.save();
+            bctx.shadowColor = "rgba(0,0,0,0.68)";
+            bctx.shadowBlur = 16;
+            bctx.shadowOffsetY = 6;
+            rr(bctx, pad, pad, pw, ph, r);
+            bctx.strokeStyle = borderCol;
+            bctx.lineWidth = 6;
+            bctx.stroke();
+            bctx.restore();
+
+            return {
+              maskB64: mc.toDataURL("image/png").split(",")[1] || "",
+              borderB64: bc.toDataURL("image/png").split(",")[1] || "",
+            };
+          },
+          { pw: vPipPx.w, ph: vPipPx.h, r: customVideoPip.borderRadius, borderCol: customVideoPip.borderColor },
+        );
+        fs.writeFileSync(vPipMaskPath, Buffer.from(vPipAssets.maskB64, "base64"));
+        fs.writeFileSync(vPipBorderPath, Buffer.from(vPipAssets.borderB64, "base64"));
+      }
+
       const tt = renderProj.topTitle;
       if (tt && tt.visible && (tt.main || tt.sub)) {
         await page.evaluate(
@@ -1711,6 +1868,10 @@ export async function renderFromLiveClipProject(input: {
         ? projCues.find((x) => x.id === renderProj.sidebar!.startCueId) || projCues[0]
         : null;
       const sidebarStartT = sidebarStartCue ? sidebarStartCue.start : -1;
+      const tierStartCue = renderProj.tierBoard
+        ? projCues.find((x) => x.id === renderProj.tierBoard!.startCueId) || projCues[0]
+        : null;
+      const tierStartT = tierStartCue ? tierStartCue.start : -1;
       for (let n = 0; n < frameCount; n += 1) {
         if (signal?.aborted) throw new Error("出片任务已取消");
         const t = n / fps;
@@ -1728,6 +1889,12 @@ export async function renderFromLiveClipProject(input: {
           Boolean(c) &&
           JSON.stringify(c!.railActive || []) !== JSON.stringify(prevC?.railActive || []);
         const railTransAnim = railChanged && c !== undefined && t - c.start >= 0 && t - c.start <= 0.24;
+        const tierIntroAnim = tierStartT >= 0 && t >= tierStartT && t <= tierStartT + 0.30;
+        const tierChanged =
+          Boolean(renderProj.tierBoard) &&
+          Boolean(c) &&
+          c!.tierActive !== prevC?.tierActive;
+        const tierTransAnim = tierChanged && c !== undefined && t - c.start >= 0 && t - c.start <= 0.24;
         const isAnim =
           (c && t >= c.start && t < c.end && (
             t >= c.end - 0.18 || c.motion === "breathe" ||
@@ -1735,6 +1902,8 @@ export async function renderFromLiveClipProject(input: {
           )) ||
           railIntroAnim ||
           railTransAnim ||
+          tierIntroAnim ||
+          tierTransAnim ||
           (Boolean(c?.upper) &&
             ((c!.motion !== "still" &&
               ((a >= 0 && a <= animWindow) ||
@@ -1742,20 +1911,71 @@ export async function renderFromLiveClipProject(input: {
                   t - c!.start - c!.second >= 0 &&
                   t - c!.start - c!.second <= 0.25))) ||
               (Boolean(c!.stepJustRevealed) && a >= 0 && a <= 0.34)));
+        const customStateMap: Record<string, { visible: boolean; activeStep: string; completedSteps: string[] }> = {};
+        let hasVisibleCustom = false;
+        if (hasCustomLayers) {
+          for (const layer of renderProj.customLayers || []) {
+            const st = resolveCustomLayerState(layer, t, (c as any) || null);
+            customStateMap[layer.id] = st;
+            if (st.visible) hasVisibleCustom = true;
+          }
+        }
+        const customKey = hasCustomLayers ? JSON.stringify(customStateMap) : "";
+        // When flowing_dark videoPip is active, step background shimmer smoothly at ~5fps (silky & fast!)
+        const vPipActive =
+          Boolean(customVideoPip) &&
+          t >= customVideoPip!.startSec &&
+          t <= customVideoPip!.endSec;
+        const flowBucket = vPipActive && customVideoPip!.backdrop === "flowing_dark" ? Math.floor(t * 5) : 0;
         const key = c
-          ? `${j}|${c.start <= t && t < c.end}|${a >= 0}|${t >= c.start + (c.second || 0)}|${isAnim ? n : -1}`
-          : "none";
+          ? `${j}|${c.start <= t && t < c.end}|${a >= 0}|${t >= c.start + (c.second || 0)}|${c.tierActive ?? -1}|${customKey}|${vPipActive ? flowBucket : -1}|${isAnim ? n : -1}`
+          : `none|${customKey}|${vPipActive ? flowBucket : -1}`;
         if (key === prevKey) continue;
         prevKey = key;
         const name = `f${n}.png`;
-        const b64: string = await page.evaluate(
-          (time: number) => (window as unknown as { exportsAt: (x: number) => string }).exportsAt(time),
-          t,
-        );
+        let customOverlayB64: string | null = null;
+        if (customPage && hasVisibleCustom) {
+          customOverlayB64 = customPngCache.get(customKey) ?? null;
+          if (!customOverlayB64) {
+            await customPage.evaluate((stMap: any) => {
+              (window as any).__applyLayerStates?.(stMap);
+            }, customStateMap);
+            const shot = (await customPage.screenshot({ omitBackground: true, type: "png" })) as Buffer;
+            customOverlayB64 = shot.toString("base64");
+            customPngCache.set(customKey, customOverlayB64);
+          }
+        }
+        const b64: string = customOverlayB64
+          ? await page.evaluate(
+              async ({ time, overlayB64 }: { time: number; overlayB64: string }) => {
+                (window as unknown as { exportsAt: (x: number) => string }).exportsAt(time);
+                const cv = document.getElementById("cv") as HTMLCanvasElement | null;
+                if (!cv) return "";
+                const ctx = cv.getContext("2d");
+                if (ctx) {
+                  await new Promise<void>((resolve) => {
+                    const im = new Image();
+                    im.onload = () => {
+                      ctx.drawImage(im, 0, 0, 1080, 1920);
+                      resolve();
+                    };
+                    im.onerror = () => resolve();
+                    im.src = `data:image/png;base64,${overlayB64}`;
+                  });
+                }
+                return cv.toDataURL("image/png").split(",")[1] || "";
+              },
+              { time: t, overlayB64: customOverlayB64 },
+            )
+          : await page.evaluate(
+              (time: number) => (window as unknown as { exportsAt: (x: number) => string }).exportsAt(time),
+              t,
+            );
         fs.writeFileSync(path.join(outRender, name), Buffer.from(b64, "base64"));
         entries.push([n, name]);
       }
     } finally {
+      if (customPage) await customPage.close().catch(() => undefined);
       await page.close();
     }
   } finally {
@@ -1785,39 +2005,84 @@ export async function renderFromLiveClipProject(input: {
     }
   }
   const hasPip = pipWindows.length > 0 && fs.existsSync(pipMaskPath) && fs.existsSync(pipBorderPath);
+  const hasCustomVideoPip =
+    Boolean(customVideoPip && vPipPx) && fs.existsSync(vPipMaskPath) && fs.existsSync(vPipBorderPath);
   let vChain = `[0:v]fps=${fpsStr},scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+  if (beautyFilter && beautyFilter.trim()) {
+    if (renderProj.blackBandMode) {
+      // Apply natural beauty strictly inside the 1080x1104 camera region so top/bottom black bands stay pure #000!
+      vChain += `[vraw];[vraw]split[vfull][vcam0];[vcam0]crop=1080:1104:0:420,${beautyFilter.trim()}[vcam1];[vfull][vcam1]overlay=0:420`;
+    } else {
+      vChain += `,${beautyFilter.trim()}`;
+    }
+  }
   if (zoomExpr !== "1") {
     vChain += `,scale=w='2*round(540*(${zoomExpr}))':h='2*round(960*(${zoomExpr}))':eval=frame,crop=1080:1920`;
   }
 
   const extraPipInputs: string[] = [];
-  if (hasPip) {
-    // Inputs 2 & 3 will be pip_mask.png and pip_border.png
-    extraPipInputs.push("-loop", "1", "-i", pipMaskPath, "-loop", "1", "-i", pipBorderPath);
-    vChain += `[vpre];[vpre]split[vmain][vpipsrc]`;
+  if (hasPip || hasCustomVideoPip) {
+    let nextInputIdx = 2;
+    let cuePipMaskIdx = -1;
+    let cuePipBorderIdx = -1;
+    if (hasPip) {
+      extraPipInputs.push("-loop", "1", "-i", pipMaskPath, "-loop", "1", "-i", pipBorderPath);
+      cuePipMaskIdx = nextInputIdx;
+      cuePipBorderIdx = nextInputIdx + 1;
+      nextInputIdx += 2;
+    }
+    let vPipMaskIdx = -1;
+    let vPipBorderIdx = -1;
+    if (hasCustomVideoPip) {
+      extraPipInputs.push("-loop", "1", "-i", vPipMaskPath, "-loop", "1", "-i", vPipBorderPath);
+      vPipMaskIdx = nextInputIdx;
+      vPipBorderIdx = nextInputIdx + 1;
+      nextInputIdx += 2;
+    }
+
+    const splitCount = 1 + (hasPip ? 1 : 0) + (hasCustomVideoPip ? 1 : 0);
+    const splitOuts = [
+      "[vmain]",
+      ...(hasPip ? ["[vpipsrc]"] : []),
+      ...(hasCustomVideoPip ? ["[vvpipsrc]"] : []),
+    ].join("");
+    vChain += `[vpre];[vpre]split=${splitCount}${splitOuts}`;
     let curMain = "vmain";
     if (mosaicBoxes.length > 0) {
       vChain += `;${buildMosaicFilterChain("vmain", "vmos", mosaicBoxes, 1080, 1920)}`;
       curMain = "vmos";
     }
     vChain += `;[${curMain}][1:v]overlay=eof_action=repeat:format=auto[vwithcard]`;
-    // Crop clean teacher head/shoulders (avoiding right-side livestream poster!) + anti-aliased rounded corners via alphamerge
-    const pipCropY = renderProj.blackBandMode ? 445 : 510;
-    vChain += `;[vpipsrc]crop=680:736:60:${pipCropY},scale=256:276,format=rgba[vpipraw];[2:v]format=gray[vpipmask];[vpipraw][vpipmask]alphamerge[vpipbox]`;
-    const bottomWins = pipWindows.filter((w) => w.corner === "bottom-right");
-    const topWins = pipWindows.filter((w) => w.corner === "top-right");
     let pipCur = "vwithcard";
-    if (bottomWins.length > 0) {
-      const en = bottomWins.map((w) => `between(t,${w.startSec.toFixed(2)},${w.endSec.toFixed(2)})`).join("+");
-      const nextLbl = topWins.length > 0 ? "vpip1b" : "vfinal";
-      vChain += `;[${pipCur}][vpipbox]overlay=x=778:y=1148:shortest=1:enable='${en}'[vpip1a];[vpip1a][3:v]overlay=x=766:y=1136:shortest=1:enable='${en}'[${nextLbl}]`;
-      pipCur = nextLbl;
+
+    if (hasPip) {
+      const pipCropY = renderProj.blackBandMode ? 445 : 510;
+      vChain += `;[vpipsrc]crop=680:736:60:${pipCropY},scale=256:276,format=rgba[vpipraw];[${cuePipMaskIdx}:v]format=gray[vpipmask];[vpipraw][vpipmask]alphamerge[vpipbox]`;
+      const bottomWins = pipWindows.filter((w) => w.corner === "bottom-right");
+      const topWins = pipWindows.filter((w) => w.corner === "top-right");
+      if (bottomWins.length > 0) {
+        const en = bottomWins.map((w) => `between(t,${w.startSec.toFixed(2)},${w.endSec.toFixed(2)})`).join("+");
+        vChain += `;[${pipCur}][vpipbox]overlay=x=778:y=1148:shortest=1:enable='${en}'[vpip1a];[vpip1a][${cuePipBorderIdx}:v]overlay=x=766:y=1136:shortest=1:enable='${en}'[vpip1b]`;
+        pipCur = "vpip1b";
+      }
+      if (topWins.length > 0) {
+        const en = topWins.map((w) => `between(t,${w.startSec.toFixed(2)},${w.endSec.toFixed(2)})`).join("+");
+        vChain += `;[${pipCur}][vpipbox]overlay=x=778:y=432:shortest=1:enable='${en}'[vpip2a];[vpip2a][${cuePipBorderIdx}:v]overlay=x=766:y=420:shortest=1:enable='${en}'[vpip2b]`;
+        pipCur = "vpip2b";
+      }
     }
-    if (topWins.length > 0) {
-      const en = topWins.map((w) => `between(t,${w.startSec.toFixed(2)},${w.endSec.toFixed(2)})`).join("+");
-      vChain += `;[${pipCur}][vpipbox]overlay=x=778:y=432:shortest=1:enable='${en}'[vpip2a];[vpip2a][3:v]overlay=x=766:y=420:shortest=1:enable='${en}'[vfinal]`;
-      pipCur = "vfinal";
+
+    if (hasCustomVideoPip && customVideoPip && vPipPx) {
+      // Aspect-clean center-face crop (avoids right-side livestream poster!) scaled into user/AI PiP box!
+      const pipCropY = renderProj.blackBandMode ? 440 : 480;
+      const en = `between(t,${customVideoPip.startSec.toFixed(2)},${customVideoPip.endSec.toFixed(2)})`;
+      vChain += `;[vvpipsrc]crop=680:760:60:${pipCropY},scale=${vPipPx.w}:${vPipPx.h}:force_original_aspect_ratio=increase,crop=${vPipPx.w}:${vPipPx.h},format=rgba[vvpipraw];[${vPipMaskIdx}:v]format=gray[vvpipmask];[vvpipraw][vvpipmask]alphamerge[vvpipbox]`;
+      const bx = Math.max(0, vPipPx.x - 14);
+      const by = Math.max(0, vPipPx.y - 14);
+      vChain += `;[${pipCur}][vvpipbox]overlay=x=${vPipPx.x}:y=${vPipPx.y}:shortest=1:enable='${en}'[vvpip1a];[vvpip1a][${vPipBorderIdx}:v]overlay=x=${bx}:y=${by}:shortest=1:enable='${en}'[vvpip1b]`;
+      pipCur = "vvpip1b";
     }
+
     vChain += `;[${pipCur}]format=yuv420p[o]`;
   } else if (mosaicBoxes.length > 0) {
     vChain += `[vbase];${buildMosaicFilterChain("vbase", "vmos", mosaicBoxes, 1080, 1920)};[vmos][1:v]overlay=eof_action=repeat:format=auto,format=yuv420p[o]`;
@@ -1826,7 +2091,7 @@ export async function renderFromLiveClipProject(input: {
   }
 
   const sfxInputs = sfxPlan.events.flatMap((e) => ["-i", e.wavPath]);
-  const sfxInputBaseIdx = 2 + (hasPip ? 2 : 0);
+  const sfxInputBaseIdx = 2 + (hasPip ? 2 : 0) + (hasCustomVideoPip ? 2 : 0);
 
   let loudnormFilter = "loudnorm=I=-15:TP=-2:LRA=11";
   try {
@@ -1949,23 +2214,23 @@ export function buildVideoBeautyFilter(params?: Partial<TeacherBeautyParams> | n
   const filters: string[] = [];
   const smoothLevel = (smooth * 0.55 + evenSkin * 0.30 + blemish * 0.15) / 100;
   if (smoothLevel > 0.04) {
-    const lumaSpatial = (1.1 + smoothLevel * 2.5).toFixed(2);
-    const chromaSpatial = (0.9 + smoothLevel * 1.8).toFixed(2);
-    const lumaTmp = (1.8 + smoothLevel * 2.4).toFixed(2);
-    filters.push(`hqdn3d=${lumaSpatial}:${chromaSpatial}:${lumaTmp}:2.0`);
+    const lumaSpatial = (1.4 + smoothLevel * 3.4).toFixed(2);
+    const chromaSpatial = (1.1 + smoothLevel * 2.4).toFixed(2);
+    const lumaTmp = (2.0 + smoothLevel * 3.0).toFixed(2);
+    filters.push(`hqdn3d=${lumaSpatial}:${chromaSpatial}:${lumaTmp}:2.2`);
   }
 
   const liftLevel = (whiten * 0.55 + darkCircles * 0.25 + evenSkin * 0.20) / 100;
   if (liftLevel > 0.03) {
-    const brightness = (0.008 + liftLevel * 0.036).toFixed(3);
-    const gamma = (1.01 + liftLevel * 0.055).toFixed(3);
-    const sat = (1.01 + liftLevel * 0.045).toFixed(3);
+    const brightness = (0.010 + liftLevel * 0.056).toFixed(3);
+    const gamma = (1.015 + liftLevel * 0.090).toFixed(3);
+    const sat = (1.01 + liftLevel * 0.055).toFixed(3);
     filters.push(`eq=brightness=${brightness}:gamma=${gamma}:saturation=${sat}`);
   }
 
   // Keep eyes, glasses, and hair crisp so natural skin smoothing never looks blurry
   if (smoothLevel > 0.04) {
-    filters.push("unsharp=5:5:0.32:5:5:0.0");
+    filters.push("unsharp=5:5:0.35:5:5:0.0");
   }
   return filters.length > 0 ? filters.join(",") : null;
 }

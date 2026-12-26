@@ -1380,6 +1380,32 @@ function registerIpc(): void {
     (_event, input: import("../shared/jianying-review").RerenderReviewCoversInput) =>
       jianyingReviewService.rerenderReviewCovers(input),
   );
+  ipcMain.handle(
+    "review:ai-edit",
+    (_event, input: import("../shared/jianying-review").ReviewAiEditInput) =>
+      jianyingReviewService.aiEditReviewClip(input),
+  );
+  ipcMain.handle(
+    "review:preview-cover-cutout",
+    (_event, input: import("../shared/jianying-review").PreviewCoverCutoutInput) =>
+      jianyingReviewService.previewCoverCutout(input),
+  );
+  ipcMain.handle(
+    "review:apply-jianying-beauty",
+    (_event, input: import("../shared/jianying-review").ApplyJianyingBeautyInput) =>
+      jianyingReviewService.applyJianyingBeauty(input),
+  );
+  ipcMain.handle(
+    "review:poll-beauty-status",
+    (_event, candidateId: string) =>
+      jianyingReviewService.pollJianyingBeautyStatus(candidateId),
+  );
+  ipcMain.handle("review:beauty-worker-state", () =>
+    jianyingReviewService.getBeautyWorkerState(),
+  );
+  ipcMain.handle("review:set-beauty-worker", (_event, enabled: boolean) =>
+    jianyingReviewService.setBeautyWorkerEnabled(enabled),
+  );
   ipcMain.handle("shell:reveal-file", (_event, filePath: string) => {
     const clean = String(filePath || "").trim();
     if (clean && fsSync.existsSync(clean)) {
@@ -1684,6 +1710,7 @@ app.whenReady().then(async () => {
     },
   );
   localMediaServer = new LocalMediaServer();
+  shareStorage?.startKeepAlive();
   jianyingReviewService = new JianyingReviewService(
     database,
     settings,
@@ -1691,6 +1718,7 @@ app.whenReady().then(async () => {
     shareStorage,
     localMediaServer,
   );
+  jianyingReviewService.startBeautyWorkerIfEnabled();
   powerMonitor.on("suspend", () => {
     feishuReplayWatcher?.suspend();
   });
@@ -1729,6 +1757,8 @@ app.whenReady().then(async () => {
 
 app.on("window-all-closed", () => {
   feishuReplayWatcher?.stop();
+  shareStorage?.stopKeepAlive();
+  jianyingReviewService?.stopBeautyWorker();
   void publisherService?.shutdown();
   void localMediaServer?.close();
   database?.close();
