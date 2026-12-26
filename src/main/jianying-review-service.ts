@@ -24,7 +24,8 @@ import type {
   SubmitJianyingResult,
   TeacherBeautyProfile,
 } from "../shared/jianying-review";
-import { listAvailableBackdrops } from "./asset-library";
+import { ReviewJobs } from "./review-jobs";
+import { listKnownCrestNames, teacherPortraits, storeTeacherPortrait, listAvailableBackdrops } from "./asset-library";
 import { resolveFfmpegBin, resolveFfprobeBin } from "./auto-production";
 import { defaultTopTitleSpec, type LiveClipProjectData } from "./auto-production-liveclip";
 import {
@@ -390,20 +391,20 @@ export function parseSrtCaptions(
 ): Array<{ start: number; end: number; text: string; highlight?: string }> {
   const blocks = String(srtContent || "")
     .replace(/\r\n/g, "\n")
-    .split(/\n{2,}/)
+    .split(/\n{2,}(?=(?:\d+[ \t]*\n)?[ \t]*\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->)/)
     .map((b) => b.trim())
     .filter(Boolean);
   const items: Array<{ start: number; end: number; text: string; highlight?: string }> = [];
   for (const block of blocks) {
-    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    const lines = block.split("\n");
     const timeLineIdx = lines.findIndex((l) => l.includes("-->"));
     if (timeLineIdx < 0) continue;
     const [startRaw, endRaw] = lines[timeLineIdx].split("-->").map((s) => s.trim());
-    const text = lines.slice(timeLineIdx + 1).join(" ").trim();
+    const text = lines.slice(timeLineIdx + 1).join("\n").trim();
     if (!text) continue;
     items.push({
-      start: Number(parseSrtTimeToSec(startRaw).toFixed(2)),
-      end: Number(parseSrtTimeToSec(endRaw).toFixed(2)),
+      start: Number(parseSrtTimeToSec(startRaw).toFixed(3)),
+      end: Number(parseSrtTimeToSec(endRaw).toFixed(3)),
       text,
     });
   }
@@ -503,6 +504,30 @@ function detectJianyingAppPath(): string | null {
 }
 
 export class JianyingReviewService {
+  readonly jobs = new ReviewJobs();
+  private readonly pickedPortraits = new Map<string, {id: string; file: string}>();
+
+  selectPortrait(candidateId: string, file: string) {
+    const id = "local:" + crypto.randomUUID();
+    this.pickedPortraits.set(candidateId, {id, file});
+    return id;
+  }
+
+  async storePortrait(candidateId: string) {
+    const clip = (await this.listReviewableClips()).find(x => x.candidateId === candidateId);
+    if (!clip || this.jobs.list(candidateId).some(j => j.state === "running")) {
+      throw new Error("请等待重出完成，再保存人像。");
+    }
+    const root = this.settings.get().clipShareRootPath || "";
+    const dir = path.join(path.dirname(clip.videoPath), "_editable");
+    const cfg = JSON.parse(await fsp.readFile(path.join(dir,"liveclip_project.json"),"utf8")).coverConfig;
+    const person = path.join(dir,"person.png");
+    if (!cfg?.portraitComplete || !(await fsp.lstat(person)).isFile()) throw new Error("请先重出双封面并确认人像完整。");
+    const name = await storeTeacherPortrait(root, clip.teacher, person);
+    const file = path.join(root, "_素材库", "老师形象库", clip.teacher, name);
+    return {id: name, url: this.mediaServer ? await this.mediaServer.registerFileUrl(file) : ""};
+  }
+
   private readonly activeTasks = new Map<
     string,
     PollJianyingTaskResult & { candidateId?: string; queueFileName?: string; queueBaseRoot?: string }
@@ -864,7 +889,20 @@ export class JianyingReviewService {
       });
     }
 
+    let libraryWarning: string | undefined;
+    const library = await teacherPortraits(shareRoot, found.teacher).catch(error => {
+      libraryWarning = error instanceof Error ? error.message : "共享盘不可用，请选择本地图片。";
+      return [];
+    });
+    const portraits = await Promise.all(library.map(async file => ({
+      id: path.basename(file), url: await registerMedia(file),
+    })));
     const coverState: ReviewCoverState = {
+      portraits, libraryWarning, portraitWarning: savedCoverCfg?.portraitWarning,
+      canStore: !!savedCoverCfg?.portraitComplete && fs.existsSync(path.join(editableDir, "person.png")),
+      personScale: savedCoverCfg?.personScale, personOffset: savedCoverCfg?.personOffset,
+      mainSizeDelta: savedCoverCfg?.mainSizeDelta, subSizeDelta: savedCoverCfg?.subSizeDelta,
+      portraitId: savedCoverCfg?.portraitId,
       portraitUrl: fs.existsSync(portraitPath) ? await registerMedia(portraitPath) : undefined,
       landscapeUrl: fs.existsSync(landscapePath) ? await registerMedia(landscapePath) : undefined,
       portraitPath,
@@ -891,6 +929,8 @@ export class JianyingReviewService {
       candidate_id: found.candidateId,
       teacher_name: found.teacher,
       video_url: videoUrl,
+      video_path: found.videoPath,
+      schoolNames: listKnownCrestNames(),
       base_video_url: baseVideoUrl,
       has_editable_layers: hasCleanBase,
       editable_project: editableProject,
@@ -927,7 +967,11 @@ export class JianyingReviewService {
     return resolveFfprobeBin(this.settings, ffmpegBin);
   }
 
-  async rerenderReviewClip(input: RerenderReviewClipInput): Promise<RerenderReviewClipResult> {
+  rerenderReviewClip(input: RerenderReviewClipInput) {
+    return this.jobs.run(input.candidate_id, "clip", () => this.renderClip(input));
+  }
+
+  private async renderClip(input: RerenderReviewClipInput): Promise<RerenderReviewClipResult> {
     const clips = await this.listReviewableClips();
     const found = clips.find((c) => c.candidateId === input.candidate_id);
     if (!found) {
@@ -948,7 +992,7 @@ export class JianyingReviewService {
       shareRootPath: shareRoot && fs.existsSync(shareRoot) ? shareRoot : undefined,
     });
 
-    const parts = [`已用时 ${res.elapsedSec} 秒重新生成成片`];
+    const parts: string[] = [];
     if (res.appliedCutCount > 0) parts.push(`已平滑删掉 ${res.appliedCutCount} 处字词片段`);
     if (res.appliedMosaicCount > 0) parts.push(`已自动打码/模糊 ${res.appliedMosaicCount} 处区域`);
     return {
@@ -957,11 +1001,15 @@ export class JianyingReviewService {
       elapsed_sec: res.elapsedSec,
       applied_mosaic_count: res.appliedMosaicCount,
       applied_cut_count: res.appliedCutCount,
-      message: `${parts.join("，")}，无需再去剪映！`,
+      message: parts.join("，") || "最新成片已保存。",
     };
   }
 
-  async rerenderReviewCovers(input: RerenderReviewCoversInput): Promise<RerenderReviewCoversResult> {
+  rerenderReviewCovers(input: RerenderReviewCoversInput) {
+    return this.jobs.run(input.candidate_id, "cover", () => this.renderCovers(input));
+  }
+
+  private async renderCovers(input: RerenderReviewCoversInput): Promise<RerenderReviewCoversResult> {
     const clips = await this.listReviewableClips();
     const found = clips.find((c) => c.candidateId === input.candidate_id);
     if (!found) {
@@ -984,11 +1032,32 @@ export class JianyingReviewService {
     const ffmpegBin = this.resolveFfmpegBin();
     const shareRoot = String(this.settings.get().clipShareRootPath ?? "").trim();
 
+    const editableDir = path.join(clipDir, "_editable");
+    const previous = await fsp.readFile(path.join(editableDir, "liveclip_project.json"), "utf8")
+      .then(s => JSON.parse(s).coverConfig as ReviewCoverConfig | undefined).catch(() => undefined);
+    let portraitOverride: {source: "library" | "local"; filePath: string} | undefined;
+    if (input.portraitId) {
+      const local = this.pickedPortraits.get(found.candidateId);
+      if (input.portraitId === "current") {
+        portraitOverride = {source: "library", filePath: path.join(editableDir, "person.png")};
+      } else if (local?.id === input.portraitId) {
+        portraitOverride = {source: "local", filePath: local.file};
+      } else {
+        const file = (await teacherPortraits(shareRoot, found.teacher)).find(p => path.basename(p) === input.portraitId);
+        if (!file) throw new Error("未找到该老师的人像，请重新选择库内人像或本地图片。");
+        portraitOverride = {source: "library", filePath: file};
+      }
+    }
     const res = await rerenderReviewCoversInPlace({
+      teacher: found.teacher,
+      portraitOverride,
       clipVideoPath: found.videoPath,
       portraitCoverPath,
       landscapeCoverPath,
       coverConfig: {
+        framingPreset: previous?.framingPreset,
+        personScale: input.personScale, personOffset: input.personOffset,
+        mainSizeDelta: input.mainSizeDelta, subSizeDelta: input.subSizeDelta,
         mainHeadline: input.mainHeadline,
         subHeadline: input.subHeadline,
         beautyStrength: input.beautyStrength,
@@ -1016,7 +1085,10 @@ export class JianyingReviewService {
       elapsed_sec: res.elapsedSec,
       portraitUrl,
       landscapeUrl,
-      message: `已用时 ${res.elapsedSec} 秒重新生成竖/横双封面！`,
+      canStore: res.coverConfig.portraitComplete,
+      portraitWarning: res.coverConfig.portraitWarning,
+      portraitId: res.coverConfig.portraitId,
+      message: `已重新生成竖/横双封面${res.coverConfig.portraitSource === "library" ? "，已采用完整透明人像" : ""}。`,
     };
   }
 

@@ -1,3 +1,5 @@
+import { semanticLines } from "../shared/subtitle-lines";
+import type { PortraitControls, ReviewJob } from "../shared/jianying-review";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   BeautyAdjustmentItem,
@@ -226,7 +228,16 @@ export function ReviewStudioView({
   const [ctx, setCtx] = useState<ReviewContext | null>(null);
   const [loading, setLoading] = useState(false);
   const [videoError, setVideoError] = useState<string>("");
-  const [fallbackToFinalVideo, setFallbackToFinalVideo] = useState(false);
+  const [layoutMode, setLayoutMode] = useState(false);
+  const resumeAt = useRef(0);
+  const [jobs, setJobs] = useState<ReviewJob[]>([]);
+  const [portrait, setPortrait] = useState<PortraitControls>({});
+  const changeMode = (layout: boolean) => {
+    resumeAt.current = videoRef.current?.currentTime || 0;
+    setLayoutMode(layout);
+    setPlaying(false);
+    setVideoError("");
+  };
   const [uiScale, setUiScale] = useState<UiScale>("large");
   const [tab, setTab] = useState<ReviewTab>("text");
 
@@ -386,7 +397,7 @@ export function ReviewStudioView({
   }, [notify]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || selectedIdRef.current) return;
     void loadClips(false);
   }, [active, loadClips]);
 
@@ -396,10 +407,14 @@ export function ReviewStudioView({
     setPlaying(false);
     setCurrentTime(0);
     setVideoError("");
-    setFallbackToFinalVideo(false);
+    setLayoutMode(false);
+    resumeAt.current = 0;
     try {
       const next = await window.workbench.getReviewContext(candidateId);
+      if (selectedIdRef.current !== candidateId) return;
       setCtx(next);
+      const {personScale, personOffset, mainSizeDelta, subSizeDelta, portraitId} = next.cover || {};
+      setPortrait({personScale, personOffset, mainSizeDelta, subSizeDelta, portraitId});
       setDuration(next.duration || 0);
       const baseProj = next.editable_project ? structuredClone(next.editable_project) : null;
       setOrigProject(baseProj ? structuredClone(baseProj) : null);
@@ -438,9 +453,25 @@ export function ReviewStudioView({
   }, [notify]);
 
   useEffect(() => {
-    if (!active || !selectedId) return;
+    if (!selectedId) return;
     void loadContext(selectedId);
-  }, [active, selectedId, refreshTick, loadContext]);
+  }, [selectedId, refreshTick, loadContext]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    let cancelled = false;
+    const refresh = async () => {
+      const list = await window.workbench.reviewJobs(selectedId);
+      if (!cancelled) setJobs(list);
+    };
+    void refresh();
+    const interval = setInterval(refresh, 700);
+    return () => { cancelled = true; clearInterval(interval); };
+  }, [selectedId, rerendering, renderingCover]);
+  const busy = rerendering || renderingCover || jobs.some(j => j.candidateId === selectedId && j.state === "running");
+  useEffect(() => {
+    if (!active) videoRef.current?.pause();
+  }, [active]);
 
   // Switch canvas mode gently when jumping to/from Annotation tab
   const handleTabChange = (nextTab: ReviewTab) => {
@@ -461,7 +492,7 @@ export function ReviewStudioView({
   }, [speed]);
 
   const playerVideoUrl =
-    !fallbackToFinalVideo && ctx?.has_editable_layers && ctx.base_video_url
+    layoutMode && ctx?.has_editable_layers && ctx.base_video_url
       ? ctx.base_video_url
       : ctx?.video_url;
 
@@ -480,6 +511,9 @@ export function ReviewStudioView({
       setCurrentTime(t);
     };
     const onLoaded = () => {
+      v.playbackRate = speed;
+      if (resumeAt.current && Number.isFinite(v.duration)) v.currentTime = Math.min(resumeAt.current, v.duration);
+      resumeAt.current = 0;
       setVideoError("");
       if (Number.isFinite(v.duration) && v.duration > 0) setDuration(v.duration);
     };
@@ -495,7 +529,7 @@ export function ReviewStudioView({
       v.removeEventListener("play", onPlay);
       v.removeEventListener("pause", onPause);
     };
-  }, [skipDeleted, cutSegments, ctx?.candidate_id, playerVideoUrl]);
+  }, [skipDeleted, cutSegments, ctx?.candidate_id, playerVideoUrl, speed]);
 
   // Active cue at currentTime
   const activeCueIdx = useMemo(() => {
@@ -524,8 +558,9 @@ export function ReviewStudioView({
     const H = cv.height;
     g.clearRect(0, 0, W, H);
 
+    if (!layoutMode && tab !== "annot") return;
     // 1. Live editable overlay rendering over clean unburned base_clean.mp4!
-    if (ctx?.has_editable_layers && project) {
+    if (layoutMode && ctx?.has_editable_layers && project) {
       const sx = W / 1080;
       const sy = H / 1920;
       const fontStack =
@@ -554,53 +589,27 @@ export function ReviewStudioView({
         g.restore();
       }
 
-      // Active cue upper card + caption
-      const cue = activeCueIdx >= 0 ? project.cues[activeCueIdx] : null;
+      const cue = project.cues[activeCueIdx];
       if (cue) {
-        if (cue.upper) {
+        const drawRows = (text: string, x: number, y: number, size: number, color: string) => {
+          if (!text) return;
+          const rows = semanticLines(text, Math.max(5, Math.floor(910 / size)), ctx.schoolNames);
+          const px = Math.min(size, Math.max(34, 180 / rows.length)) * sy;
           g.save();
-          const cx = cue.ux * sx;
-          const cy = cue.uy * sy;
-          const label = cue.upper.replace(/[\^|]/g, " · ").slice(0, 26);
-          const fSize = Math.max(12, Math.round(Math.min(cue.us, 58) * sy));
-          g.font = `800 ${fSize}px ${fontStack}`;
-          const tw = Math.min(W * 0.86, g.measureText(label).width + 24);
-          const th = fSize + 18;
-          g.fillStyle =
-            cue.style === "major"
-              ? "rgba(255,234,139,0.94)"
-              : cue.style === "compare" || cue.style === "bars" || cue.style === "summary"
-                ? "rgba(10,14,24,0.84)"
-                : "rgba(15,23,42,0.78)";
-          g.strokeStyle = "rgba(255,234,139,0.75)";
-          g.lineWidth = 1.5;
-          g.beginPath();
-          g.roundRect(cx - tw / 2, cy - th / 2, tw, th, 8);
-          g.fill();
-          g.stroke();
-          g.fillStyle = cue.style === "major" ? "#111827" : "#FFEA8B";
+          g.font = "800 " + px + "px " + fontStack;
           g.textAlign = "center";
           g.textBaseline = "middle";
-          g.fillText(label, cx, cy, W * 0.82);
+          g.shadowColor = "#000d";
+          g.shadowBlur = 5;
+          g.fillStyle = color;
+          rows.forEach((row, i) => g.fillText(row, x*sx, y*sy + (i-(rows.length-1)/2)*px*1.16, W*.85));
           g.restore();
-        }
-        if (cue.caption) {
-          g.save();
-          const cx = cue.x * sx;
-          const cy = cue.y * sy;
-          const fSize = Math.max(13, Math.round(cue.size * sy));
-          g.font = `800 ${fSize}px ${fontStack}`;
-          g.textAlign = "center";
-          g.textBaseline = "middle";
-          g.lineWidth = 4;
-          g.strokeStyle = "rgba(0,0,0,0.88)";
-          g.strokeText(cue.caption, cx, cy, W * 0.9);
-          g.fillStyle = "#FFFFFF";
-          g.fillText(cue.caption, cx, cy, W * 0.9);
-          g.restore();
-        }
+        };
+        drawRows(cue.upper.replace(/[|^]/g," · "), cue.ux, cue.uy, cue.us, "#F3DF87");
+        drawRows(cue.caption, cue.x, cue.y, cue.size, "#fff");
       }
     }
+    if (tab !== "annot") return;
 
     // 2. Red-box / red-circle visual annotations
     const drawBox = (box: NormalizedBox, idxLabel: string, dashed = false) => {
@@ -632,7 +641,7 @@ export function ReviewStudioView({
       if (ann.box) drawBox(ann.box, `#${idx + 1}`);
     });
     if (draftBox) drawBox(draftBox, "新", true);
-  }, [ctx?.has_editable_layers, project, activeCueIdx, annotations, draftBox]);
+  }, [ctx, project, activeCueIdx, annotations, draftBox, layoutMode, tab]);
 
   const seekTo = (sec: number) => {
     const v = videoRef.current;
@@ -674,7 +683,7 @@ export function ReviewStudioView({
     }
 
     // Drag live title / upper card / subtitle if editable layers exist!
-    if (ctx?.has_editable_layers && project) {
+    if (layoutMode && ctx?.has_editable_layers && project) {
       const py = pt.y * 1920;
       const cue = activeCueIdx >= 0 ? project.cues[activeCueIdx] : null;
       if (project.topTitle.visible && py < 430) {
@@ -794,13 +803,13 @@ export function ReviewStudioView({
     // Map sub-sentence character offset precisely using proportional timing or word_timings!
     const computeCharTime = (cue: ReviewEditableCue, spanEl: HTMLElement, node: Node, offset: number, isEnd: boolean): number => {
       const fullText = spanEl.textContent || cue.caption || cue.raw;
-      const totalChars = Math.max(1, fullText.length);
+      const totalChars = Math.max(1, fullText.replace(/\n/g, "").length);
       let charPos = isEnd ? totalChars : 0;
       try {
         const pre = document.createRange();
         pre.selectNodeContents(spanEl);
         pre.setEnd(node, offset);
-        charPos = Math.max(0, Math.min(totalChars, pre.toString().length));
+        charPos = Math.max(0, Math.min(totalChars, pre.toString().replace(/\n/g, "").length));
       } catch {
         // fallback to boundary
       }
@@ -875,6 +884,12 @@ export function ReviewStudioView({
       if (!prev || !prev.cues[idx]) return prev;
       const next = structuredClone(prev);
       next.cues[idx] = { ...next.cues[idx]!, ...patch };
+      if (patch.motion || patch.upper !== undefined) next.cues[idx]!.cardContinued = false;
+      if (patch.motion && ["stagger","underline","breathe"].includes(patch.motion)) {
+        next.cues[idx]!.layout = "lower_card";
+        next.cues[idx]!.delay = 0;
+        next.cues[idx]!.zoom = 1;
+      }
       return next;
     });
   };
@@ -895,7 +910,7 @@ export function ReviewStudioView({
     notify({
       kind: "success",
       text: isMosaicComment(comment)
-        ? "已添加打码意见（点「应用修改并 6 秒重出成片」即可直接生效）"
+        ? "已添加打码意见，点「应用修改并重出成片」即可生效。"
         : "已添加到修改单",
     });
   };
@@ -1063,6 +1078,7 @@ export function ReviewStudioView({
       annotations.length +
       beautyAdjustments.length;
     if (origProject && project) {
+      count += project.cues.filter((c,i) => c.upper !== origProject.cues[i]?.upper || c.motion !== origProject.cues[i]?.motion).length;
       if (
         origProject.topTitle.x !== project.topTitle.x ||
         origProject.topTitle.yMain !== project.topTitle.yMain ||
@@ -1098,7 +1114,20 @@ export function ReviewStudioView({
           text_edits: [],
         });
       }
-      await loadContext(ctx.candidate_id);
+      if (selectedIdRef.current !== ctx.candidate_id) return;
+      const updated = await window.workbench.getReviewContext(ctx.candidate_id);
+      if (selectedIdRef.current !== ctx.candidate_id) return;
+      // Only reset edits that were actually submitted. Leave the cover form untouched.
+      setCtx(updated);
+      setLayoutMode(false);
+      setPlaying(false);
+      setCurrentTime(0);
+      setOrigProject(updated.editable_project ?? null);
+      setProject(current => current === project ? updated.editable_project ?? null : current);
+      setAnnotations(current => current.filter(a => !annotations.includes(a)));
+      setCutSegments(current => current.filter(c => !cutSegments.includes(c)));
+      setUndoStack([]);
+      setRedoStack([]);
     } catch (error) {
       notify({ kind: "error", text: error instanceof Error ? error.message : String(error) });
     } finally {
@@ -1119,7 +1148,16 @@ export function ReviewStudioView({
         maskOpacity: coverMaskOpacity,
         backdropPath: coverBackdropPath,
         selectedFrameFile: coverSelectedFrame,
+        ...portrait,
       });
+      if (selectedIdRef.current !== ctx.candidate_id) return;
+      setCtx(prev => prev?.cover ? {...prev, cover: {
+        ...prev.cover, ...portrait, portraitId: res.portraitId, canStore: res.canStore,
+        portraitWarning: res.portraitWarning, mainHeadline: coverMain, subHeadline: coverSub,
+        maskOpacity: coverMaskOpacity, beautyStrength: coverBeauty, backdropPath: coverBackdropPath,
+        selectedFrameFile: coverSelectedFrame, portraitUrl: res.portraitUrl, landscapeUrl: res.landscapeUrl,
+      }} : prev);
+      setPortrait(prev => prev === portrait ? {...prev, portraitId:res.portraitId} : prev);
       setCoverPortraitUrl(res.portraitUrl);
       setCoverLandscapeUrl(res.landscapeUrl);
       notify({ kind: "success", text: res.message });
@@ -1132,6 +1170,8 @@ export function ReviewStudioView({
 
   const restoreCoverSettings = () => {
     if (!ctx?.cover) return;
+    const {personScale, personOffset, mainSizeDelta, subSizeDelta, portraitId} = ctx.cover;
+    setPortrait({personScale, personOffset, mainSizeDelta, subSizeDelta, portraitId});
     setCoverMain(ctx.cover.mainHeadline);
     setCoverSub(ctx.cover.subHeadline);
     setCoverBeauty(ctx.cover.beautyStrength);
@@ -1203,7 +1243,7 @@ export function ReviewStudioView({
             className="rev-clip-select"
             value={selectedId}
             onChange={(e) => setSelectedId(e.target.value)}
-            disabled={loading || clips.length === 0}
+            disabled={busy || loading || clips.length === 0}
           >
             {clips.length === 0 ? (
               <option value="">暂无可审阅成片</option>
@@ -1248,12 +1288,22 @@ export function ReviewStudioView({
               </button>
             ))}
           </div>
-          <button type="button" className="button small secondary" onClick={() => void loadClips(true)}>
+          <button type="button" className="button small secondary" disabled={busy} onClick={() => void loadClips(true)}>
             刷新片单
           </button>
         </div>
       </header>
 
+      <div className="rev-job-log">
+      {jobs.filter(j => j.candidateId === selectedId).map(job =>
+        <div key={job.kind} role="status" className={"pub-banner " + (job.state === "failed" ? "error" : job.state === "done" ? "ok" : "warn")}>
+          <strong>{job.kind === "clip" ? "成片" : "双封面"} · {job.state === "running" ? "重出中" : job.state === "failed" ? "失败" : "已完成"}</strong>
+          {"　" + job.elapsedSec.toFixed(1) + " 秒　"}
+          {job.finishedAt && new Date(job.finishedAt).toLocaleTimeString() + "　"}
+          {job.message}
+        </div>
+      )}
+      </div>
       {/* Loud honest warning when shared drive `_素材库` is unreachable */}
       {ctx?.shared_drive_warning && (
         <div className="pub-banner warn" style={{ margin: "0 0 10px 0", fontSize: 13 }}>
@@ -1269,6 +1319,11 @@ export function ReviewStudioView({
         <div className="rev-body">
           {/* LEFT: Live Interactive Video Preview + Compact 2-3 Line Highlighted Transcript */}
           <div className="rev-left">
+            <div className="rev-scale-group" style={{justifyContent:"center"}}>
+              <button className={"button small " + (!layoutMode ? "primary" : "ghost")} aria-pressed={!layoutMode} onClick={() => changeMode(false)}>看真实成片</button>
+              <button className={"button small " + (layoutMode ? "primary" : "ghost")} aria-pressed={layoutMode}
+                disabled={!ctx.has_editable_layers || !ctx.base_video_url} onClick={() => changeMode(true)}>拖字排版模式</button>
+            </div>
             <div className="rev-player-shell">
               <div className="rev-video-stage">
                 <video
@@ -1278,15 +1333,16 @@ export function ReviewStudioView({
                   preload="auto"
                   playsInline
                   className="rev-video-el"
+                  onClick={togglePlay}
                   onError={() => {
-                    if (!fallbackToFinalVideo && ctx.base_video_url && ctx.video_url && playerVideoUrl === ctx.base_video_url) {
-                      setFallbackToFinalVideo(true);
+                    if (layoutMode && ctx.base_video_url && ctx.video_url && playerVideoUrl === ctx.base_video_url) {
+                      changeMode(false);
                       return;
                     }
                     setVideoError("视频加载失败，请确认共享盘已连通后点「刷新片单」。");
                   }}
                 />
-                <canvas
+                {(layoutMode || tab === "annot") && <canvas
                   ref={canvasRef}
                   width={360}
                   height={640}
@@ -1302,15 +1358,15 @@ export function ReviewStudioView({
                   onPointerDown={onCanvasPointerDown}
                   onPointerMove={onCanvasPointerMove}
                   onPointerUp={onCanvasPointerUp}
-                />
+                />}
               </div>
               {videoError && <div className="pub-banner error">{videoError}</div>}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, opacity: 0.78, padding: "4px 2px" }}>
                 <span>
                   {drawMode === "drag"
-                    ? ctx.has_editable_layers
+                    ? layoutMode && ctx.has_editable_layers
                       ? "拖拽模式：直接按住画面上的标题、字幕或卡片就能挪位置"
-                      : "看片模式：点画面播放/暂停（旧版成片如需画面拖字，请重新自动出片）"
+                      : "点击画面播放或暂停"
                     : drawMode === "circle"
                       ? "画红圈模式：在画面拖拽圈出要改的区域"
                       : "拉红框模式：在画面拖拽框出区域（如写「全篇打细码」会自动打码）"}
@@ -1410,6 +1466,7 @@ export function ReviewStudioView({
                       }}
                       style={{
                         display: "inline",
+                        whiteSpace: "pre-wrap",
                         padding: "1px 3px",
                         marginRight: 4,
                         borderRadius: 4,
@@ -1626,6 +1683,7 @@ export function ReviewStudioView({
                       orig &&
                       (orig.caption !== cue.caption ||
                         orig.highlight !== cue.highlight ||
+                        orig.motion !== cue.motion ||
                         orig.upper !== cue.upper ||
                         orig.size !== cue.size);
                     return (
@@ -1658,7 +1716,7 @@ export function ReviewStudioView({
                             )}
                           </div>
                         </div>
-                        <input
+                        <textarea rows={2} aria-label="底部字幕"
                           value={cue.caption}
                           onFocus={pushUndoSnapshot}
                           onChange={(e) => updateCueField(idx, { caption: e.target.value })}
@@ -1683,16 +1741,28 @@ export function ReviewStudioView({
                             style={{ width: 68 }}
                           />
                         </div>
-                        {cue.upper && (
+                        <select aria-label="轻动效" value={cue.motion}
+                          onChange={e => {
+                            pushUndoSnapshot();
+                            updateCueField(idx, { motion:e.target.value });
+                          }}>
+                          {[...new Set([orig?.motion, cue.motion])].filter(m => m && !["stagger", "underline", "breathe", "still", "fade"].includes(m))
+                            .map(m => <option value={m} key={m}>原动效 · {m}</option>)}
+                          <option value="still">静止</option>
+                          <option value="fade">淡入</option>
+                          <option value="stagger">双行错拍大字</option>
+                          <option value="underline">金线划重点</option>
+                          <option value="breathe">轻推呼吸 · 1.04×</option>
+                        </select>
                           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                            <input
+                            <textarea rows={2} aria-label="特效文字"
                               value={cue.upper}
                               onFocus={pushUndoSnapshot}
                               onChange={(e) => updateCueField(idx, { upper: e.target.value })}
                               placeholder="上方卡片/校徽文字"
                               style={{ flex: 1 }}
                             />
-                            <button
+                            {cue.upper && <button
                               type="button"
                               className="button small ghost"
                               onClick={() => {
@@ -1701,9 +1771,8 @@ export function ReviewStudioView({
                               }}
                             >
                               删卡片
-                            </button>
+                            </button>}
                           </div>
-                        )}
                       </div>
                     );
                   })}
@@ -1750,6 +1819,51 @@ export function ReviewStudioView({
                         )}
                       </div>
                     </div>
+                  </div>
+
+                  <div className="rev-card-block rev-portraits">
+                    <strong>老师形象库 · {ctx.teacher_name}</strong>
+                    <div className="rev-portrait-actions">
+                      <button className={"button small " + (!portrait.portraitId ? "primary" : "ghost")}
+                        onClick={() => setPortrait(p => ({...p, portraitId:""}))}>视频取帧</button>
+                      <button className={"button small " + (portrait.portraitId?.startsWith("local:") ? "primary" : "ghost")}
+                        onClick={async () => {
+                          try {
+                            const id = await window.workbench.chooseReviewPortrait(ctx.candidate_id);
+                            if (id && selectedIdRef.current === ctx.candidate_id) setPortrait(p => ({...p, portraitId:id}));
+                          } catch (e) { notify({kind:"error", text:String(e)}); }
+                        }}>选本地图片</button>
+                      <button className="button small secondary" disabled={!ctx.cover?.canStore || busy}
+                        title="重出双封面并确认人像完整后，可保存当前透明 PNG"
+                        onClick={async () => {
+                          try {
+                            const item = await window.workbench.storeReviewPortrait(ctx.candidate_id);
+                            setCtx(old => old?.candidate_id === ctx.candidate_id && old.cover ? {...old,
+                              cover:{...old.cover, portraits:[item, ...old.cover.portraits || []], libraryWarning:undefined}} : old);
+                            notify({kind:"success", text:"已另存为该老师的新透明人像。"});
+                          } catch (e) { notify({kind:"error", text:"保存失败，请检查共享盘的写入权限。" + String(e)}); }
+                        }}>当前抠图存入形象库</button>
+                    </div>
+                    {ctx.cover?.portraits?.length ? <div className="rev-portrait-list">
+                      {ctx.cover.portraits.map(item => <button key={item.id} type="button" title="使用这张库内人像"
+                        aria-pressed={portrait.portraitId === item.id}
+                        onClick={() => setPortrait(p => ({...p, portraitId:item.id}))}>
+                        <img loading="lazy" src={item.url} alt="库内人像" />
+                      </button>)}
+                    </div> : <small>{ctx.cover?.libraryWarning || "该老师暂无库内人像。可选本地图片，重出双封面后再存入形象库。"}</small>}
+                    {portrait.portraitId === "current" && <small>沿用上次双封面的透明人像</small>}
+                    {ctx.cover?.portraitWarning && <small role="alert">{ctx.cover.portraitWarning}</small>}
+                    {([
+                      ["personScale","人物缩放",.65,1.4,.01,1],
+                      ["personOffset","左右偏移",-240,240,2,0],
+                      ["mainSizeDelta","主标题字号",-32,32,1,0],
+                      ["subSizeDelta","副标题字号",-32,32,1,0],
+                    ] as const).map(([key,label,min,max,step,def]) =>
+                      <label key={key}>{label}
+                        <input type="range" min={min} max={max} step={step} value={portrait[key] ?? def}
+                          onChange={e => setPortrait({...portrait, [key]: Number(e.target.value)})}/>
+                        <output>{key === "personScale" ? Math.round((portrait[key] ?? def)*100)+"%" : (portrait[key] ?? def)+" px"}</output>
+                      </label>)}
                   </div>
 
                   {/* Cover Headline */}
@@ -1808,7 +1922,7 @@ export function ReviewStudioView({
                           <button
                             key={cand.file}
                             type="button"
-                            onClick={() => setCoverSelectedFrame(cand.file)}
+                            onClick={() => {setCoverSelectedFrame(cand.file); setPortrait(p => ({...p, portraitId:""}));}}
                             style={{
                               padding: 2,
                               borderRadius: 8,
@@ -1870,10 +1984,10 @@ export function ReviewStudioView({
                   <button
                     type="button"
                     className="button primary"
-                    disabled={renderingCover}
+                    disabled={busy}
                     onClick={() => void handleRerenderCovers()}
                   >
-                    {renderingCover ? "正在美颜抠图并重出双封面…" : "3 秒重出竖/横双封面"}
+                    {renderingCover ? "正在美颜抠图并重出双封面…" : "重出竖/横双封面"}
                   </button>
                 </div>
               )}
@@ -2137,15 +2251,20 @@ export function ReviewStudioView({
               )}
 
               <div style={{ display: "flex", gap: 8 }}>
+                <button className="button small ghost" disabled={!ctx.video_path}
+                  onClick={async () => {
+                    if (ctx.video_path && !(await window.workbench.revealFileInFinder(ctx.video_path)).ok)
+                      notify({kind:"error", text:"找不到成片，请重连共享盘后刷新片单。"});
+                  }}>打开成片文件</button>
                 <button
                   type="button"
                   className="button primary"
                   style={{ flex: 2 }}
-                  disabled={rerendering || submitting}
+                  disabled={busy || submitting}
                   onClick={() => void handleRerenderClip()}
                 >
                   {rerendering
-                    ? "正在 6 秒重出成片…"
+                    ? "正在重出成片…"
                     : `应用修改并重出成片${totalChangeCount > 0 ? ` (${totalChangeCount})` : ""}`}
                 </button>
                 <button

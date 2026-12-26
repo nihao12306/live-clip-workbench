@@ -189,7 +189,29 @@ export interface ReviewBackdropOption {
   previewUrl: string;
 }
 
-export interface ReviewCoverState {
+export interface ReviewJob {
+  candidateId: string;
+  kind: "clip" | "cover";
+  state: "running" | "done" | "failed";
+  message: string;
+  startedAt: number;
+  finishedAt?: number;
+  elapsedSec: number;
+}
+
+export interface PortraitControls {
+  personScale?: number;
+  personOffset?: number;
+  mainSizeDelta?: number;
+  subSizeDelta?: number;
+  portraitId?: string;
+}
+
+export interface ReviewCoverState extends PortraitControls {
+  portraits?: Array<{id: string; url: string}>;
+  portraitWarning?: string;
+  libraryWarning?: string;
+  canStore?: boolean;
   portraitUrl?: string;
   landscapeUrl?: string;
   portraitPath?: string;
@@ -216,6 +238,8 @@ export interface ReviewEditableCue {
   caption: string;
   style: string;
   motion: string;
+  cardContinued?: boolean;
+  layout?: "lower_card" | "pip_full";
   x: number;
   y: number;
   size: number;
@@ -258,6 +282,8 @@ export interface ReviewContext {
   teacher_name?: string;
   /** 主进程提供的本地可播放预览路径或自定义协议 URL */
   video_url: string;
+  video_path?: string;
+  schoolNames?: string[];
   /** 若存在未烧字的干净底片，提供给画布实时交互叠加预览 */
   base_video_url?: string;
   /** 本条成片是否支持审阅台内直接拖拽/重出成片 */
@@ -297,7 +323,7 @@ export interface RerenderReviewClipResult {
   message: string;
 }
 
-export interface RerenderReviewCoversInput {
+export interface RerenderReviewCoversInput extends PortraitControls {
   candidate_id: string;
   mainHeadline: string;
   subHeadline: string;
@@ -308,6 +334,9 @@ export interface RerenderReviewCoversInput {
 }
 
 export interface RerenderReviewCoversResult {
+  canStore?: boolean;
+  portraitWarning?: string;
+  portraitId?: string;
   ok: boolean;
   elapsed_sec: number;
   portraitUrl: string;

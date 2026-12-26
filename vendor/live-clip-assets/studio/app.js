@@ -3,10 +3,10 @@ let d,current,logos=new Map(),dirty=false,drag=null
 const styles={
   schoolgrid:['多校并列',null,gold],
   plain:['无框浅金大字',null,gold],
-  major:['奶油金词卡',gold,'#0F172A'],
-  white:['白底数据卡','#FFFFFF','#0F172A'],
-  cream:['白底金字','#FFFFFF','#B4831D'],
-  yellow:['暖金白字','#EAB308','#0F172A'],
+  major:['奶油金词卡',null,gold],
+  white:['白字',null,'white'],
+  cream:['浅金字',null,gold],
+  yellow:['浅金字',null,gold],
   school:['校徽与数据标',null,gold],
   pair:['并列双项',null,gold],
   compare:['双校对比',null,gold],
@@ -37,7 +37,25 @@ function fontStack(font){
   if(pref==='douyin'&&d.fonts&&d.fonts.douyin)return 'douyin, '+font+', "PingFang SC", "Microsoft YaHei", sans-serif'
   return font+', puhuiti, "PingFang SC", "Microsoft YaHei", sans-serif'
 }
+function wrapSemantic(text,width){
+  if(text.includes('\n'))return text.replace(/\r/g,'').split('\n')
+  if(text.length<=width)return [text]
+  if(window.semanticLines)return window.semanticLines(text,width,window.schoolNames)
+  // Standalone preview without the workbench bridge.
+  const rows=['']
+  for(const {segment} of new Intl.Segmenter('zh',{granularity:'word'}).segment(text)){
+    if(rows.at(-1)&&rows.at(-1).length+segment.length>width)rows.push('')
+    rows[rows.length-1]+=segment
+  }
+  return rows
+}
 function line(text,x,y,size,font,color,bg,hi='',limit=910){
+  if(!text)return
+  const rows=wrapSemantic(text,Math.max(5,Math.floor(limit/size)))
+  const px=Math.min(size,Math.max(34,180/rows.length))
+  rows.forEach((row,i)=>singleLine(row,x,y+(i-(rows.length-1)/2)*px*1.16,px,font,color,bg,hi,limit))
+}
+function singleLine(text,x,y,size,font,color,bg,hi='',limit=910){
   if(!text)return
   g.save();g.translate(x,y);g.font=(d.fonts&&d.fonts[font]?'':'bold ')+size+'px '+fontStack(font)
   g.textBaseline='middle';let w=g.measureText(text).width
@@ -98,25 +116,10 @@ function wrapTextLines(text,maxW,fontSpec,maxLines=2){
   const s=String(text||'').trim()
   if(!s)return []
   g.save();g.font=fontSpec
-  if(g.measureText(s).width<=maxW){g.restore();return [s]}
-  const lines=[]
-  let cur=''
-  for(const ch of s){
-    const next=cur+ch
-    if(g.measureText(next).width>maxW&&cur){
-      lines.push(cur)
-      cur=ch
-      if(lines.length>=maxLines-1){
-        // Put the remainder on the last line (caller can fit-scale if still wide — ZERO char truncation!)
-        const restIdx=lines.join('').length
-        lines.push(s.slice(restIdx))
-        g.restore()
-        return lines
-      }
-    }else cur=next
-  }
-  if(cur)lines.push(cur)
+  const width=Math.max(4,Math.floor(maxW/g.measureText('字').width))
   g.restore()
+  const lines=wrapSemantic(s,width)
+  if(lines.length>maxLines&&!s.includes('\n'))lines.splice(maxLines-1,Infinity,lines.slice(maxLines-1).join(''))
   return lines
 }
 function drawFittedText(text,x,y,maxW,fontSpec,color,align='left'){
@@ -243,16 +246,16 @@ function drawPersistentSidebar(t,c){
   g.restore()
 }
 function drawFullPipBackdrop(c){
-  // Clean calm editorial slate-navy backdrop (y=416..1532) — restrained 3-color palette!
+  // Full-screen summary only. Lower cards use text shadows, without a panel.
   g.save()
   const grad=g.createLinearGradient(0,416,0,1532)
-  grad.addColorStop(0,'rgba(11,16,30,0.98)')
-  grad.addColorStop(1,'rgba(16,24,42,0.99)')
+  grad.addColorStop(0,'#000')
+  grad.addColorStop(1,'#000')
   g.fillStyle=grad
   g.fillRect(0,416,1080,1116)
   const glow=g.createRadialGradient(240,540,30,240,540,600)
-  glow.addColorStop(0,'rgba(37,99,235,0.16)')
-  glow.addColorStop(1,'rgba(37,99,235,0)')
+  glow.addColorStop(0,'rgba(243,223,135,0.16)')
+  glow.addColorStop(1,'rgba(243,223,135,0)')
   g.fillStyle=glow
   g.fillRect(0,416,1080,1116)
   g.fillStyle='rgba(243,223,135,0.36)'
@@ -264,14 +267,17 @@ function draw(t){
   g.clearRect(0,0,1080,1920)
   drawStarfieldBands()
   if(d.title&&d.title.length){
-    let grad=g.createLinearGradient(0,0,1080,510);grad.addColorStop(0,'#080e31');grad.addColorStop(1,'#283b83');g.fillStyle=grad;g.fillRect(0,0,1080,510)
-    for(let j=1;j<=135;j++){g.fillStyle='#ffffff85';g.fillRect((j*229)%1080,(j*j*17)%510,j%3+1,j%3+1)}
+    g.fillStyle='#000';g.fillRect(0,0,1080,510)
     d.title.slice(0,2).forEach((s,i)=>line(s,540,i?364:225,91,'upper',i?gold:'white'))
   }
   const c=active(t);if(v)v.style.transform='none'
   if(!c)return
-  const isFullPip=c.layout==='pip_full'
-  if(isFullPip)drawFullPipBackdrop(c)
+  const isFullPip=c.layout==='pip_full'&&Boolean(c.upper)
+  const next=d.cues[d.cues.indexOf(c)+1]
+  const continuing=next?.cardContinued&&next.upper===c.upper&&next.start-c.end<0.035
+  const ease=p=>{p=Math.min(1,Math.max(0,p));return p*p*(3-2*p)}
+  const exit=continuing?1:ease((c.end-t)/0.18)
+  if(isFullPip){g.save();g.globalAlpha*=exit;drawFullPipBackdrop(c);g.restore()}
   drawPersistentSidebar(t,c)
 
   const a=t-c.start-(c.delay||0)
@@ -279,13 +285,60 @@ function draw(t){
   if(v)v.style.transform='scale('+z+')'
 
   const hasUpper=Boolean(c.upper)&&(a>=0||c.cardContinued)
-  if(hasUpper){
+  const light=['stagger','underline','breathe'].includes(c.motion)
+  const multilineUpper=c.upper&&c.upper.includes('\n')
+  const captionRows=wrapSemantic(c.caption||'',Math.max(5,Math.floor(910/c.size)))
+  const upperY=captionRows.length>1&&c.uy<c.y?Math.min(c.uy,c.y-c.size*captionRows.length*.58-c.us*1.3-22):c.uy
+  let solo=false
+  if(light&&(a>=0||c.cardContinued)){
+    const txt=(c.upper||c.caption||'').replace(/[|^]/g,' · ')
+    const enter=c.cardContinued?1:ease(a/0.2)
+    const sz=c.upper?c.us:c.size
+    g.save()
+    g.translate(c.upper?c.ux:c.x,c.upper?upperY:c.y)
+    g.globalAlpha*=exit*enter
+    if(c.motion==='stagger'){
+      let rows=wrapSemantic(txt,Math.max(4,Math.round(txt.length*0.58)))
+      if(rows.length===1&&c.upper&&c.caption&&c.caption!==txt){
+        rows=[c.caption,txt]
+        solo=true
+      }
+      if(rows.length===1){
+        const tokens=Array.from(new Intl.Segmenter('zh',{granularity:'word'}).segment(txt))
+        if(tokens.length>1&&!window.schoolNames?.includes(txt)&&!/\d/.test(txt)){
+          const i=tokens.at(-1).index
+          rows=[txt.slice(0,i),txt.slice(i)]
+        }
+      }
+      if(rows.length>1)line(rows[0],0,-sz*.64,sz*.78,'upper','white',null)
+      const p=rows.length===1||c.cardContinued?1:ease((a-.15)/.22)
+      g.globalAlpha*=p
+      line(rows.length===1?txt:rows.slice(1).join('\n'),0,(rows.length===1?0:sz*.53)+(1-p)*14,sz*1.12,'upper',gold,null)
+    }else{
+      const k=c.motion==='breathe'?1+.04*Math.sin(Math.PI*Math.max(0,a)/Math.max(.1,c.end-c.start-(c.delay||0)))**2:1
+      g.scale(k,k)
+      line(txt,0,0,sz,'upper','white',null,c.highlight)
+      if(c.motion==='underline'){
+        const rows=wrapSemantic(txt,Math.max(5,Math.floor(910/sz)))
+        const index=Math.max(0,rows.findIndex(s=>c.highlight&&s.includes(c.highlight)))
+        const row=rows[index],key=c.highlight&&row.includes(c.highlight)?c.highlight:row
+        g.font=sz+'px '+fontStack('upper')
+        const w=g.measureText(row).width,ratio=Math.min(1,910/(w+30))
+        const left=(g.measureText(row.slice(0,row.indexOf(key))).width-w/2)*ratio
+        g.strokeStyle=gold;g.lineWidth=6;g.lineCap='round';g.beginPath()
+        const y=sz*(.62+(index-(rows.length-1)/2)*1.16)
+        g.moveTo(left,y);g.lineTo(left+g.measureText(key).width*ratio*ease((a-.08)/.36),y);g.stroke()
+      }
+    }
+    g.restore()
+  }else if(hasUpper){
     const anchorX=isFullPip?540:c.ux
-    const anchorY=isFullPip?940:c.uy
+    const anchorY=isFullPip?940:upperY
     const stepAnim=c.stepJustRevealed?Math.min(1,Math.max(0,a/0.26)):1
     const stepEase=1-Math.pow(1-stepAnim,3)
     const stepReady=!c.stepJustRevealed||a>=0
     g.save()
+    g.globalAlpha*=exit
     g.translate(anchorX,anchorY)
     const outerMotionCue=c.cardContinued?Object.assign({},c,{motion:'still'}):c
     const {p,wipe}=applyMotionTransform(outerMotionCue,Math.max(0,a))
@@ -299,7 +352,9 @@ function draw(t){
     // Before word onset of a newly revealed step, hold at previous step count (ZERO early spoiler!)
     const effectiveReveal=c.stepJustRevealed&&!stepReady?Math.max(1,revealCap-1):revealCap
 
-    if(c.style==='schoolgrid'){
+    if(multilineUpper){
+      line(c.upper,0,0,c.us,'upper',gold,null)
+    }else if(c.style==='schoolgrid'){
       const names=c.upper.split('|')
       const slot=Math.min(310,900/Math.max(1,names.length))
       names.forEach((rawName,i)=>{
@@ -374,7 +429,7 @@ function draw(t){
           drawFittedText(mainLabel,x,-1,mw-24,mf,'#0F172A','center')
           g.restore()
           if(sub)line(sub,x,62,32,'caption','#FFFFFF',null,'',420)
-          else if(topLabel&&head)line(topLabel,x,-66,28,'upper',i===0?'#E2E8F0':gold,null,'',400)
+          else if(topLabel&&head)line(topLabel,x,-66,28,'upper',i===0?'#FFFFFF':gold,null,'',400)
           g.restore()
         }
       }
@@ -403,9 +458,7 @@ function draw(t){
       const topY=isFullPip?-cardH/2:(anchorBottomOffset-cardH)
 
       g.save()
-      roundRect(-cardW/2,topY,cardW,cardH,22)
-      g.fillStyle=isFullPip?'rgba(14,20,34,0.88)':'rgba(12,16,24,0.68)';g.fill()
-      g.strokeStyle='rgba(255,255,255,0.18)';g.lineWidth=1.8;g.stroke()
+      g.shadowColor='#000d';g.shadowBlur=9;g.shadowOffsetY=3
 
       drawFittedText(head,-cardW/2+30,topY+headerH/2,cardW-170,'900 '+(isFullPip?42:34)+'px '+fontStack('upper'),'#FFFFFF','left')
       if(totalSteps>1){
@@ -439,8 +492,8 @@ function draw(t){
 
         roundRect(-cardW/2+22,curY,cardW-44,rh,14)
         if(isCurrent&&hasProgressiveReveal){
-          g.fillStyle='rgba(37,99,235,0.28)';g.fill()
-          g.strokeStyle='rgba(147,197,253,0.65)';g.lineWidth=1.8;g.stroke()
+          g.fillStyle='rgba(243,223,135,0.28)';g.fill()
+          g.strokeStyle='rgba(243,223,135,0.65)';g.lineWidth=1.8;g.stroke()
         }else{
           g.fillStyle='rgba(255,255,255,0.06)';g.fill()
         }
@@ -449,7 +502,7 @@ function draw(t){
         const br=isCurrent?20:16
         g.fillStyle=isCurrent?gold:'rgba(148,163,184,0.36)'
         g.beginPath();g.arc(cx,cy,br,0,Math.PI*2);g.fill()
-        g.fillStyle=isCurrent?'#0F172A':'#E2E8F0'
+        g.fillStyle=isCurrent?'#0F172A':'#FFFFFF'
         g.textAlign='center';g.textBaseline='middle'
         g.font='900 '+(isCurrent?24:20)+'px '+fontStack('upper')
         g.fillText(isCompleted?'✓':String(i+1),cx,cy+1)
@@ -458,9 +511,9 @@ function draw(t){
         const maxTw=cardW-142
         if(isCurrent&&stDesc){
           drawFittedText(stTitle,tx,cy-16,maxTw,'900 33px '+fontStack('upper'),gold,'left')
-          drawFittedText(stDesc,tx,cy+18,maxTw,'600 25px '+fontStack('caption'),'#F1F5F9','left')
+          drawFittedText(stDesc,tx,cy+18,maxTw,'600 25px '+fontStack('caption'),'#FFFFFF','left')
         }else{
-          drawFittedText(stTitle,tx,cy,maxTw,(isCurrent?'900 ':'700 ')+(isCurrent?33:27)+'px '+fontStack(isCurrent?'upper':'caption'),isCurrent?gold:'#E2E8F0','left')
+          drawFittedText(stTitle,tx,cy,maxTw,(isCurrent?'900 ':'700 ')+(isCurrent?33:27)+'px '+fontStack(isCurrent?'upper':'caption'),isCurrent?gold:'#FFFFFF','left')
         }
         g.restore()
         curY+=rh+rowGap
@@ -478,9 +531,7 @@ function draw(t){
       const anchorBottomOffset=isFullPip?cardH/2:Math.min(175,1395-anchorY)
       const topY=isFullPip?-cardH/2:(anchorBottomOffset-cardH)
       g.save()
-      roundRect(-cardW/2,topY,cardW,cardH,22)
-      g.fillStyle=isFullPip?'rgba(14,20,34,0.88)':'rgba(12,16,24,0.68)';g.fill()
-      g.strokeStyle='rgba(255,255,255,0.18)';g.lineWidth=1.8;g.stroke()
+      g.shadowColor='#000d';g.shadowBlur=9;g.shadowOffsetY=3
       drawFittedText(headerPart,0,topY+44,cardW-80,'900 '+(isFullPip?42:36)+'px '+fontStack('upper'),'#FFFFFF','center')
       rows.forEach((rawRow,i)=>{
         const [lbl,pctRaw,note]=rawRow.split(':')
@@ -494,7 +545,7 @@ function draw(t){
         roundRect(barX,ry-barH/2,barW,barH,12);g.fillStyle='rgba(255,255,255,0.13)';g.fill()
         const fillW=Math.max(24,barW*(pct/100)*barP)
         const grad=g.createLinearGradient(barX,0,barX+barW,0)
-        grad.addColorStop(0,'#2563EB');grad.addColorStop(1,'#60A5FA')
+        grad.addColorStop(0,gold);grad.addColorStop(1,'#FFFFFF')
         roundRect(barX,ry-barH/2,fillW,barH,12);g.fillStyle=grad;g.fill()
         drawFittedText(note?note.trim():(pct+'%'),cardW/2-34,ry,160,'900 '+(isFullPip?32:28)+'px '+fontStack('upper'),gold,'right')
       })
@@ -580,9 +631,7 @@ function draw(t){
         const anchorBottomOffset=isFullPip?cardH/2:Math.min(175,1395-anchorY)
         const topY=isFullPip?-cardH/2:(anchorBottomOffset-cardH)
         g.save()
-        roundRect(-cardW/2,topY,cardW,cardH,22)
-        g.fillStyle=isFullPip?'rgba(14,20,34,0.88)':'rgba(12,16,24,0.68)';g.fill()
-        g.strokeStyle='rgba(255,255,255,0.18)';g.lineWidth=1.8;g.stroke()
+      g.shadowColor='#000d';g.shadowBlur=9;g.shadowOffsetY=3
         drawFittedText(head,-cardW/2+30,topY+headerH/2,cardW-60,'900 '+(isFullPip?40:34)+'px '+fontStack('upper'),'#FFFFFF','left')
         rows.forEach((r,i)=>{
           const ry=topY+headerH+i*(rowH+gap)
@@ -596,9 +645,9 @@ function draw(t){
           g.fillStyle=gold;g.fill()
           if(r.val){
             drawFittedText(r.k,-cardW/2+44,ry+rowH*0.33,cardW-88,'900 '+(isFullPip?33:29)+'px '+fontStack('upper'),gold,'left')
-            drawWrappedBlock(r.val,-cardW/2+44,ry+rowH*0.70,cardW-88,30,'600 '+(isFullPip?28:25)+'px '+fontStack('caption'),'#F8FAFC',2,'left')
+            drawWrappedBlock(r.val,-cardW/2+44,ry+rowH*0.70,cardW-88,30,'600 '+(isFullPip?28:25)+'px '+fontStack('caption'),'#FFFFFF',2,'left')
           }else{
-            drawWrappedBlock(r.k,-cardW/2+44,ry+rowH/2,cardW-88,34,'800 '+(isFullPip?34:30)+'px '+fontStack('upper'),'#F8FAFC',2,'left')
+            drawWrappedBlock(r.k,-cardW/2+44,ry+rowH/2,cardW-88,34,'800 '+(isFullPip?34:30)+'px '+fontStack('upper'),'#FFFFFF',2,'left')
           }
           g.restore()
         })
@@ -618,9 +667,9 @@ function draw(t){
         const topY=458-anchorY
         g.save()
         roundRect(leftX,topY,300,48,24)
-        g.fillStyle='rgba(37,99,235,0.28)';g.fill()
-        g.strokeStyle='rgba(147,197,253,0.55)';g.lineWidth=1.8;g.stroke()
-        drawFittedText('核心结论 · 建议收藏',leftX+150,topY+25,270,'900 26px '+fontStack('upper'),'#E0F2FE','center')
+        g.fillStyle='rgba(243,223,135,0.28)';g.fill()
+        g.strokeStyle='rgba(243,223,135,0.55)';g.lineWidth=1.8;g.stroke()
+        drawFittedText('核心结论 · 建议收藏',leftX+150,topY+25,270,'900 26px '+fontStack('upper'),'#FFFFFF','center')
 
         drawFittedText(head,leftX,topY+106,fullW,'900 56px '+fontStack('upper'),'#FFFFFF','left')
 
@@ -659,16 +708,16 @@ function draw(t){
           g.strokeStyle='rgba(255,255,255,0.12)';g.lineWidth=1.8;g.stroke()
 
           roundRect(leftX,curY+16,8,cardH-32,4)
-          g.fillStyle=i===0?gold:'#60A5FA';g.fill()
+          g.fillStyle=i===0?gold:'#FFFFFF';g.fill()
 
           const textX=leftX+34
           const textMaxW=rowW-60
           if(ptSub){
             drawFittedText(numTag+'  '+ptTitle,textX,curY+cardH*0.33,textMaxW,'900 38px '+fontStack('upper'),gold,'left')
-            drawWrappedBlock(ptSub,textX,curY+cardH*0.70,textMaxW,38,'600 32px '+fontStack('caption'),'#F1F5F9',2,'left')
+            drawWrappedBlock(ptSub,textX,curY+cardH*0.70,textMaxW,38,'600 32px '+fontStack('caption'),'#FFFFFF',2,'left')
           }else{
             drawFittedText(numTag,textX,curY+cardH*0.28,80,'900 30px '+fontStack('upper'),gold,'left')
-            drawWrappedBlock(ptTitle,textX,curY+cardH*0.64,textMaxW,42,'800 36px '+fontStack('caption'),'#F8FAFC',2,'left')
+            drawWrappedBlock(ptTitle,textX,curY+cardH*0.64,textMaxW,42,'800 36px '+fontStack('caption'),'#FFFFFF',2,'left')
           }
           g.restore()
           curY+=cardH+gap
@@ -683,9 +732,7 @@ function draw(t){
         const anchorBottomOffset=Math.min(175,1395-anchorY)
         const topY=anchorBottomOffset-cardH
         g.save()
-        roundRect(-cardW/2,topY,cardW,cardH,22)
-        g.fillStyle='rgba(12,16,24,0.72)';g.fill()
-        g.strokeStyle='rgba(255,255,255,0.18)';g.lineWidth=1.8;g.stroke()
+      g.shadowColor='#000d';g.shadowBlur=9;g.shadowOffsetY=3
         drawFittedText(head,-cardW/2+30,topY+headerH/2,cardW-60,'900 35px '+fontStack('upper'),'#FFFFFF','left')
         pts.forEach((rawPt,i)=>{
           const colonIdx=rawPt.search(/[:：]/)
@@ -708,9 +755,9 @@ function draw(t){
           const numTag=String(i+1).padStart(2,'0')
           if(ptSub){
             drawFittedText(numTag+' '+ptTitle,-cardW/2+44,ry+rowH*0.33,cardW-88,'900 30px '+fontStack('upper'),gold,'left')
-            drawWrappedBlock(ptSub,-cardW/2+44,ry+rowH*0.70,cardW-88,28,'600 26px '+fontStack('caption'),'#F1F5F9',2,'left')
+            drawWrappedBlock(ptSub,-cardW/2+44,ry+rowH*0.70,cardW-88,28,'600 26px '+fontStack('caption'),'#FFFFFF',2,'left')
           }else{
-            drawWrappedBlock(numTag+'  '+ptTitle,-cardW/2+44,ry+rowH/2,cardW-88,32,'800 30px '+fontStack('caption'),'#F8FAFC',2,'left')
+            drawWrappedBlock(numTag+'  '+ptTitle,-cardW/2+44,ry+rowH/2,cardW-88,32,'800 30px '+fontStack('caption'),'#FFFFFF',2,'left')
           }
           g.restore()
         })
@@ -812,16 +859,17 @@ function draw(t){
         line(r,240,rLogo?44:0,Math.min(c.us,48),'school',rLogo?'#FFFFFF':color,null,'',395)
         g.restore()
       }
-    }else line(c.upper,0,0,c.us,c.style==='school'?'school':'upper',color,bg)
+    }else line(c.upper.replace(/\^/g,' · '),0,0,c.us,c.style==='school'?'school':'upper',color,bg)
     g.restore()
   }
-  if(c.caption&&c.caption.length>19){
-    const mid=Math.ceil(c.caption.length/2)
-    line(c.caption.slice(0,mid),c.x,c.y-24,47,'caption','white',null,c.highlight)
-    line(c.caption.slice(mid),c.x,c.y+33,47,'caption','white',null,c.highlight)
-  }else if(c.caption)line(c.caption,c.x,c.y,c.size,'caption','white',null,c.highlight)
+  if(c.caption&&!solo&&(!light||c.upper)){
+    g.save()
+    g.globalAlpha*=ease((c.end-t)/.18)
+    line(c.caption,c.x,c.y,c.size,'caption','white',null,c.highlight)
+    g.restore()
+  }
 }
-function exportsAt(t){
+window.exportsAt=function(t){
   draw(t);return cv.toDataURL('image/png').split(',')[1]
 }
 async function init(){

@@ -1,3 +1,5 @@
+import { semanticLines } from "../shared/subtitle-lines";
+import { listKnownCrestNames, UNIVERSITY_ALIAS_MAP } from "./asset-library";
 import {
   allHookPicks,
   type TextClip,
@@ -277,91 +279,45 @@ export function buildWordAccurateCutSegments(
  * Split Chinese text into balanced, readable subtitle lines (8–15 chars),
  * never leaving an awkward 1–3 char orphan tail like "的".
  */
-export function splitBalancedSubtitleLines(text: string, maxChars = 15): string[] {
-  const cleaned = text.replace(/\s+/g, " ").trim();
-  if (!cleaned) return [];
-
-  // 1. First split by natural Chinese sentence/clause punctuation
-  const rawClauses = cleaned
-    .split(/(?<=[，。！？；：,.!?;:])/)
-    .map((c) => stripEdgePunctuation(c))
-    .filter(Boolean);
-
-  // Merge tiny trailing/standalone fragments (<= 3 chars) into neighbor if combined <= maxChars + 2
-  const clauses: string[] = [];
-  for (const c of rawClauses) {
-    const prev = clauses[clauses.length - 1];
-    if (prev && c.length <= 3 && prev.length + c.length <= maxChars + 2) {
-      clauses[clauses.length - 1] = `${prev}${c}`;
-    } else if (prev && prev.length <= 3 && prev.length + c.length <= maxChars + 2) {
-      clauses[clauses.length - 1] = `${prev}${c}`;
-    } else {
-      clauses.push(c);
-    }
+export function splitBalancedSubtitleLines(text: string, maxChars = 15, words: AccurateCutSegment["sourceWords"] = []): string[] {
+  const source = text.replace(/[ \t]+/g, " ").trim();
+  const names = [...listKnownCrestNames(), ...Object.keys(UNIVERSITY_ALIAS_MAP)];
+  const lines: string[] = [];
+  for (const raw of semanticLines(source, maxChars, names, words)) {
+    const line = stripEdgePunctuation(raw);
+    if (!line) continue;
+    const last = lines.length - 1;
+    if (!source.includes("\n") && last >= 0 && (line.length <= 3 || lines[last]!.length <= 3)) {
+      lines[last] += line;
+    } else lines.push(line);
   }
+  return lines;
+}
 
-  // 2. Balance any clause still longer than maxChars into near-equal halves/thirds
-  // Preferring natural Chinese break characters and NEVER splitting inside common multi-char terms.
-  const out: string[] = [];
-  const preferBreakAfter = new Set(["的", "了", "呢", "吧", "啊", "、", "，", " ", "个", "家", "厂"]);
-  const preferBreakBefore = new Set(["在", "是", "和", "与", "跟", "把", "就", "都", "也", "但", "而", "比", "然", "所", "如", "你", "我", "他", "互", "社", "数", "计", "用", "字", "腾", "市", "心"]);
-  const protectedTerms = [
-    "互联网", "社会学", "数据分析", "计算机", "用户研究", "字节跳动", "市场营销", "心理学",
-    "校招官网", "大厂校招", "高分段", "冷门专业", "同等重要", "任何一个", "认认真真",
-  ];
-
-  const isInsideProtectedTerm = (clause: string, idx: number): boolean => {
-    for (const term of protectedTerms) {
-      let from = 0;
-      while (true) {
-        const pos = clause.indexOf(term, from);
-        if (pos < 0) break;
-        if (idx > pos && idx < pos + term.length) return true;
-        from = pos + 1;
-      }
-    }
-    return false;
-  };
-
-  const splitClauseBalanced = (clause: string): string[] => {
-    if (clause.length <= maxChars) return [clause];
-    const numParts = Math.ceil(clause.length / maxChars);
-    const parts: string[] = [];
-    let cursor = 0;
-
-    for (let p = 0; p < numParts - 1; p += 1) {
-      const remaining = clause.length - cursor;
-      const partsLeft = numParts - p;
-      const ideal = cursor + Math.round(remaining / partsLeft);
-      const lo = Math.max(cursor + 4, ideal - 3);
-      const hi = Math.min(clause.length - 4, ideal + 3);
-      let best = ideal;
-      let bestScore = -999;
-
-      for (let idx = lo; idx <= hi; idx += 1) {
-        let score = -Math.abs(idx - ideal) * 2;
-        if (preferBreakAfter.has(clause[idx - 1]!)) score += 6;
-        if (preferBreakBefore.has(clause[idx]!)) score += 5;
-        if (isInsideProtectedTerm(clause, idx)) score -= 24;
-        if (score > bestScore) {
-          bestScore = score;
-          best = idx;
-        }
-      }
-      const chunk = stripEdgePunctuation(clause.slice(cursor, best));
-      if (chunk) parts.push(chunk);
-      cursor = best;
-    }
-    const tail = stripEdgePunctuation(clause.slice(cursor));
-    if (tail) parts.push(tail);
-    return parts;
-  };
-
-  for (const clause of clauses) {
-    out.push(...splitClauseBalanced(clause));
+/** Preserve the exact onset of unchanged words even when ASR duplicated a syllable. */
+export function correctedCue(cue: TimedSubtitleCue, text?: string): TimedSubtitleCue {
+  if (!text || text === cue.text) return cue;
+  const times = cue.charTimings;
+  const chars = normalizeMatchText(text);
+  if (!times?.length || !chars) return {...cue, text};
+  let head = 0, tail = 0;
+  const common = Math.min(times.length, chars.length);
+  while (head < common && times[head]!.ch === chars[head]) head++;
+  while (tail < common-head && times[times.length-1-tail]!.ch === chars[chars.length-1-tail]) tail++;
+  // For inserted characters take time from the nearest source syllable.
+  if (times.length === head + tail && chars.length > times.length) {
+    if (head) head--; else tail--;
   }
+  const start = times[head]?.startSec ?? times.at(-1)!.endSec;
+  const end = Math.max(start, times[times.length-tail-1]?.endSec ?? start);
+  const replacements = chars.slice(head, chars.length-tail);
+  const step = (end-start)/Math.max(1, replacements.length);
+  const middle = replacements.split("").map((ch,i) => ({ch, startSec:start+i*step, endSec:start+(i+1)*step}));
+  return {...cue, text, charTimings:[...times.slice(0,head), ...middle, ...times.slice(times.length-tail)]};
+}
 
-  return out.filter(Boolean);
+export function subtitleSrt(cues: TimedSubtitleCue[]): string {
+  return cues.map(c => [c.id, formatSrtTime(c.startSec) + " --> " + formatSrtTime(c.endSec), c.text, ""].join("\n")).join("\n");
 }
 
 export function formatSrtTime(sec: number): string {
@@ -392,7 +348,7 @@ export function buildTimedSubtitleCues(
     const actualDur = Math.max(0.25, actualDurationsSec?.[i] ?? plannedDur);
     const timeScale = actualDur / plannedDur;
 
-    const lines = splitBalancedSubtitleLines(seg.text, 15);
+    const lines = splitBalancedSubtitleLines(seg.text, 15, seg.sourceWords);
     if (lines.length === 0) {
       timelineCursor += actualDur;
       continue;
@@ -462,7 +418,20 @@ export function buildTimedSubtitleCues(
     timelineCursor += actualDur;
   }
 
-  // Smoothly resolve tiny overlaps and seamlessly bridge tiny gaps <= 0.42s (LiveClip style!)
+  // A clipped word at a segment join must not flash as its own subtitle.
+  for (let i = 1; i < cues.length;) {
+    const before = cues[i-1]!, current = cues[i]!;
+    if (before.isHook !== current.isHook || current.startSec - before.endSec > .42 ||
+        Math.min(before.text.length, current.text.length) > 3) { i++; continue; }
+    before.text += current.text;
+    before.endSec = current.endSec;
+    before.charTimings = before.charTimings && current.charTimings
+      ? [...before.charTimings, ...current.charTimings] : undefined;
+    cues.splice(i, 1);
+  }
+  cues.forEach((cue, i) => { cue.id = i + 1; });
+
+  // Bridge tiny timing gaps while preserving real breaths.
   for (let i = 0; i < cues.length - 1; i += 1) {
     const cur = cues[i]!;
     const next = cues[i + 1]!;
@@ -470,7 +439,7 @@ export function buildTimedSubtitleCues(
       const mid = Number(((cur.endSec + next.startSec) / 2).toFixed(3));
       cur.endSec = Math.max(cur.startSec + 0.2, mid);
       next.startSec = cur.endSec;
-    } else if (next.startSec - cur.endSec <= 0.42) {
+    } else if (next.startSec - cur.endSec < 0.22 - 1e-6) {
       cur.endSec = next.startSec;
     }
   }
@@ -478,9 +447,7 @@ export function buildTimedSubtitleCues(
     cues[cues.length - 1]!.endSec = Number(Math.max(cues[cues.length - 1]!.startSec + 0.3, timelineCursor).toFixed(3));
   }
 
-  const srt = cues
-    .map((c) => `${c.id}\n${formatSrtTime(c.startSec)} --> ${formatSrtTime(c.endSec)}\n${c.text}\n`)
-    .join("\n");
+  const srt = subtitleSrt(cues);
 
   return {
     cues,

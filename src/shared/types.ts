@@ -935,6 +935,9 @@ export interface WorkbenchApi {
     sync_target?: string;
     message?: string;
   }>;
+  reviewJobs(candidateId: string): Promise<import("./jianying-review").ReviewJob[]>;
+  chooseReviewPortrait(candidateId: string): Promise<string | null>;
+  storeReviewPortrait(candidateId: string): Promise<{id: string; url: string}>;
   rerenderReviewClip(
     input: import("./jianying-review").RerenderReviewClipInput,
   ): Promise<import("./jianying-review").RerenderReviewClipResult>;

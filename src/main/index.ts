@@ -127,6 +127,8 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow: BrowserWindow | undefined;
+let quitting = false;
+app.on("before-quit", () => { quitting = true; });
 let database: DatabaseService;
 let settings: SettingsService;
 let sources: SourceAdapterRegistry;
@@ -265,6 +267,13 @@ function createWindow(): void {
       sandbox: false,
     },
   });
+  if (process.platform === "darwin") {
+    mainWindow.on("close", event => {
+      if (quitting || smokeTest) return;
+      event.preventDefault();
+      mainWindow?.hide();
+    });
+  }
   if (process.env.VITE_DEV_SERVER_URL) {
     void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
   } else {
@@ -1352,6 +1361,15 @@ function registerIpc(): void {
   ipcMain.handle("review:sync-patch", (_event, patch: JianyingReviewPatchV1) =>
     jianyingReviewService.syncPatchToEditMachine(patch),
   );
+  ipcMain.handle("review:jobs", (_event, id: string) => jianyingReviewService.jobs.list(id));
+  ipcMain.handle("review:store-portrait", (_event, id: string) => jianyingReviewService.storePortrait(id));
+  ipcMain.handle("review:choose-portrait", async (_event, id: string) => {
+    if (!mainWindow) return null;
+    const choice = await dialog.showOpenDialog(mainWindow, {
+      properties: ["openFile"], filters: [{name:"人像", extensions:["png", "jpg", "jpeg", "webp"]}],
+    });
+    return choice.canceled || !choice.filePaths[0] ? null : jianyingReviewService.selectPortrait(id, choice.filePaths[0]);
+  });
   ipcMain.handle(
     "review:rerender-clip",
     (_event, input: import("../shared/jianying-review").RerenderReviewClipInput) =>
@@ -1701,10 +1719,11 @@ app.whenReady().then(async () => {
   await cleanupExpiredWork();
   backupDatabaseIfConfigured();
   setInterval(backupDatabaseIfConfigured, 6 * 60 * 60 * 1000).unref();
-  ensureWindowsDesktopShortcut();
+  if (!process.argv.includes("--smoke-test")) ensureWindowsDesktopShortcut();
   createWindow();
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+    else { mainWindow.show(); mainWindow.focus(); }
   });
 });
 

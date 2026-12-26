@@ -7,6 +7,7 @@ import type {
   CutSegmentItem,
   VisualAnnotationItem,
 } from "../shared/jianying-review";
+import type { PortraitControls } from "../shared/jianying-review";
 import { renderRouteACovers } from "./auto-production-cover";
 import {
   pickHardwareVideoEncoderArgs,
@@ -37,7 +38,11 @@ export interface WordDeletionRange {
   isMidSentence?: boolean;
 }
 
-export interface ReviewCoverConfig {
+export interface ReviewCoverConfig extends PortraitControls {
+  framingPreset?: string;
+  portraitSource?: "auto" | "library" | "local";
+  portraitWarning?: string;
+  portraitComplete?: boolean;
   mainHeadline: string;
   subHeadline: string;
   beautyStrength: number; // 0..1
@@ -293,8 +298,8 @@ export function formatProjectCuesToSrt(cues: LiveClipProjectData["cues"]): strin
   return cues
     .filter((c) => Boolean(c.caption || c.upper))
     .map((c, idx) => {
-      const text = (c.caption || c.upper).trim();
-      return `${idx + 1}\n${formatSrtTs(c.start)} --> ${formatSrtTs(c.end)}\n${text}`;
+      const text = (c.caption || c.raw || c.upper).trim();
+      return `${idx + 1}\n${formatSrtTs(c.start)} --> ${formatSrtTs(c.stop ?? c.end)}\n${text}`;
     })
     .join("\n\n");
 }
@@ -512,12 +517,9 @@ export async function rerenderReviewClipInPlace(input: {
     await fs.promises.copyFile(outWorkMp4, tmpDest);
     await fs.promises.rename(tmpDest, input.clipVideoPath);
 
-    // Update companion .srt if present
-    let finalSrtPath = input.srtPath;
-    if (finalSrtPath) {
-      const srtText = formatProjectCuesToSrt(effectiveProject.cues);
-      await fs.promises.writeFile(finalSrtPath, srtText, "utf8");
-    }
+    const parsed = path.parse(input.clipVideoPath);
+    const finalSrtPath = input.srtPath || path.join(parsed.dir, parsed.name.replace(/_成片$/i, "") + "_字幕.srt");
+    await fs.promises.writeFile(finalSrtPath, formatProjectCuesToSrt(effectiveProject.cues), "utf8");
 
     // Persist updated project.json into `_editable/`
     await fs.promises.mkdir(editableDir, { recursive: true });
@@ -563,6 +565,8 @@ export async function rerenderReviewCoversInPlace(input: {
   portraitCoverPath: string;
   landscapeCoverPath: string;
   coverConfig: ReviewCoverConfig;
+  teacher?: string;
+  portraitOverride?: {source: "library" | "local"; filePath: string};
   ffmpegBin: string;
   shareRootPath?: string;
 }): Promise<{
@@ -594,6 +598,9 @@ export async function rerenderReviewCoversInPlace(input: {
     let coverRes;
     try {
       coverRes = await renderRouteACovers({
+        ...input.coverConfig,
+        teacher: input.teacher,
+        portraitOverride: input.portraitOverride,
         browser,
         ffmpegBin: input.ffmpegBin,
         videoPath: videoForCover,
@@ -622,7 +629,16 @@ export async function rerenderReviewCoversInPlace(input: {
     await fs.promises.copyFile(tmpLandscape, tmpL);
     await fs.promises.rename(tmpL, input.landscapeCoverPath);
 
+    await fs.promises.mkdir(editableDir, { recursive: true });
+    const personFile = path.join(editableDir, "person.png");
+    await fs.promises.copyFile(coverRes.cutoutPath, personFile + ".tmp");
+    await fs.promises.rename(personFile + ".tmp", personFile);
     const updatedConfig: ReviewCoverConfig = {
+      ...input.coverConfig,
+      portraitSource: coverRes.portraitSource,
+      portraitWarning: coverRes.portraitWarning,
+      portraitComplete: coverRes.portraitComplete,
+      portraitId: coverRes.portraitSource === "auto" ? "" : "current",
       mainHeadline: input.coverConfig.mainHeadline,
       subHeadline: input.coverConfig.subHeadline,
       beautyStrength: coverRes.beautyStrength,

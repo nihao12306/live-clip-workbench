@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import { resolveLiveClipAssetsDir } from "./auto-production-visuals";
 
@@ -649,4 +650,64 @@ export function getAssetLibraryStatus(shareRootPath?: string): AssetLibraryStatu
     logoCount,
     fontNames,
   };
+}
+
+/** Exact folder names only. Never guess teacher identity or follow a library junction. */
+async function teacherFolder(root: string, teacher: string, create: boolean) {
+  if (!root || !(await fs.promises.stat(root).catch(() => null))?.isDirectory()) {
+    throw new Error("共享盘未连通，请重新连接或选择本地图片。");
+  }
+  if (!teacher || teacher !== teacher.trim() || /[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(teacher) ||
+      /^(未知|未指定|老师|未知老师|未分老师|未分类|未命名|con|prn|aux|nul|com\d|lpt\d)$/i.test(teacher)) {
+    throw new Error("请先确认该片的出镜老师，或选择本地图片。");
+  }
+  let folder = root;
+  for (const component of ["_素材库", "老师形象库", teacher]) {
+    folder = path.join(folder, component);
+    if (create) await fs.promises.mkdir(folder).catch(e => { if (e.code !== "EEXIST") throw e; });
+    const stat = await fs.promises.lstat(folder);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("形象库路径异常，请联系共享盘管理员。");
+  }
+  return folder;
+}
+
+export async function teacherPortraits(root: string, teacher: string): Promise<string[]> {
+  try {
+    const dir = await teacherFolder(root, teacher, false);
+    return (await fs.promises.readdir(dir, { withFileTypes: true }))
+      .filter(e => e.isFile() && !e.name.startsWith(".") && /\.png$/i.test(e.name))
+      .map(e => path.join(dir, e.name)).sort().reverse();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+export async function storeTeacherPortrait(root: string, teacher: string, source: string) {
+  const dir = await teacherFolder(root, teacher, true);
+  const name = Date.now() + "-" + crypto.randomUUID() + ".png";
+  const dest = path.join(dir, name);
+  await fs.promises.copyFile(source, dest, fs.constants.COPYFILE_EXCL);
+  return name;
+}
+
+let cachedKnownCrestNames: string[] | null = null;
+export function listKnownCrestNames(): string[] {
+  if (cachedKnownCrestNames) return cachedKnownCrestNames;
+  const names = new Set<string>(Object.values(UNIVERSITY_ALIAS_MAP));
+  try {
+    const dir = path.join(resolveLiveClipAssetsDir(), "crests");
+    if (fs.existsSync(dir)) {
+      for (const ent of fs.readdirSync(dir)) {
+        if (ent.endsWith(".png")) {
+          const base = ent.slice(0, -4).trim();
+          if (base.length >= 2) names.add(base);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  cachedKnownCrestNames = [...names].sort((a, b) => b.length - a.length);
+  return cachedKnownCrestNames;
 }

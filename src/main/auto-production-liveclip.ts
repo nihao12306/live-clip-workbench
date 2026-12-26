@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  listKnownCrestNames,
   listAvailableMotions,
   listAvailableSfx,
   normalizeUniversityName,
@@ -18,6 +19,7 @@ import {
 } from "./asset-library";
 import type { TeacherBeautyParams } from "../shared/jianying-review";
 import type { AutoProductionFramingPreset } from "../shared/publisher";
+import { semanticLines } from "../shared/subtitle-lines";
 import type { TimedSubtitleCue } from "./auto-production-cut";
 import {
   resolveLiveClipAssetsDir,
@@ -460,27 +462,6 @@ export function resolveWordSyncedOffsets(
   };
 }
 
-let cachedKnownCrestNames: string[] | null = null;
-function listKnownCrestNames(): string[] {
-  if (cachedKnownCrestNames) return cachedKnownCrestNames;
-  const names = new Set<string>(Object.values(UNIVERSITY_ALIAS_MAP));
-  try {
-    const dir = path.join(resolveLiveClipAssetsDir(), "crests");
-    if (fs.existsSync(dir)) {
-      for (const ent of fs.readdirSync(dir)) {
-        if (ent.endsWith(".png")) {
-          const base = ent.slice(0, -4).trim();
-          if (base.length >= 2) names.add(base);
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
-  cachedKnownCrestNames = [...names].sort((a, b) => b.length - a.length);
-  return cachedKnownCrestNames;
-}
-
 export function detectMentionedUniversities(text: string): string[] {
   if (!text) return [];
   const entries: Array<{ token: string; full: string }> = [];
@@ -591,13 +572,10 @@ export function buildFallbackLiveClipPlan(input: {
       patch.trigger = logosInCue[0];
       patch.caption = text;
     } else if (/[？?]$/.test(text) && text.length <= 15) {
-      patch.upper = text.replace(/[？?]+$/, "？");
-      patch.caption = "";
+      patch.caption = text;
       patch.style = "plain";
-      patch.motion = "stamp";
-      patch.sfx = "沉稳重音盖章";
-      patch.uy = soloY;
-      patch.us = 78;
+      patch.motion = "breathe";
+      patch.size = 70;
     } else {
       const matchedConcepts = conceptTerms
         .filter((t) => text.includes(t))
@@ -641,6 +619,31 @@ export function buildFallbackLiveClipPlan(input: {
  * - Feeds live dynamic catalogs from built-in + shared drive (`_素材库/动效/`, `_素材库/音效/`, `_素材库/企业Logo/`, 147 crests)
  * - Supports multi-cue structured charts (`flowchart`, `bars`, `compare`, `specs`, `summary`) AND high-value `pip_full` fullscreen summary mode!
  */
+/** Limit edits to local ASR errors. Preserve numbers, polarity and speaker cadence. */
+export function acceptCaptionCorrection(source: string, proposed: unknown, context = source): string {
+  if (typeof proposed !== "string") return source;
+  const text = proposed.trim();
+  if (!text || source === text || Math.abs(text.length - source.length) > 3 ||
+      /[\n\r#^|【】]|^(标题|总结|结论|重点|建议)[：:]/.test(text)) return source;
+  if (source.includes("双飞") && text.includes("双非") &&
+      (/机票|旅游|往返|航班/.test(source) || !/升学|学校|大学|专业|学历|院校|考研|报考|高校|本科|985|211|录取|研究生|双非/.test(context))) return source;
+  if (source.includes("沟通点") && text.includes("沟痛点")) return source;
+  if (listKnownCrestNames().some(name => source.includes(name) && !text.includes(name))) return source;
+  const anchors = (s: string) => s.match(/\d+(?:[.-]\d+)*%?|[不无没别非未莫否]|不能|必须|一定|可能|千万|最好/g)?.join("|") ?? "";
+  if (anchors(source.replace(/双飞/g, "双非")) !== anchors(text.replace(/双飞/g, "双非"))) return source;
+  // Count substitutions, insertions and deletions, including equal-length rewrites.
+  const row = Array.from({length: source.length + 1}, (_, i) => i);
+  for (const ch of text) {
+    let diagonal = row[0]++;
+    for (let j = 1; j <= source.length; j++) {
+      const old = row[j]!;
+      row[j] = Math.min(old + 1, row[j - 1]! + 1, diagonal + Number(ch !== source[j - 1]));
+      diagonal = old;
+    }
+  }
+  return row[source.length]! <= Math.min(3, Math.max(1, Math.floor(source.length / 3))) ? text : source;
+}
+
 export async function planLiveClipDisplayJson(input: {
   title: string;
   teacher: string;
@@ -673,7 +676,7 @@ export async function planLiveClipDisplayJson(input: {
   const detectedSchools = detectMentionedUniversities(fullText);
 
   const validMotionIds = new Set(whitelist.motions.map((m) => m.id));
-  validMotionIds.add("still");
+  for (const motion of ["still", "stagger", "underline", "breathe"]) validMotionIds.add(motion);
   const validSfxIds = new Set(whitelist.sfxList.map((s) => s.id));
 
   const motionMenu = whitelist.motions
@@ -729,13 +732,15 @@ ${motionMenu}
    - 可用质感音效目录（**全片极度克制：只在重要校徽亮牌、多词累加首块或关键转折点轻点 1 次，绝大多数普通词卡和延续句一律填 \`sfx: ""\` 保持静音！**）：
 ${sfxMenu}${assetBlock}
 
+逐句按上下文审校口播，edits 必须覆盖每条原始编号，每条都输出 caption，包含纯字幕和跨句延续句。只修同音误识和专有名词，如升学语境双飞→双非、通点→痛点、中国法政法→中国政法，旅游双飞不要改。保留语气、口头词、数字、否定和原句顺序，禁止标题、总结、润色、增删观点或跨句搬字，每句字数差绝对值最多 3，不确定照抄。upper 可省略。
+轻动效可用 stagger（双行错拍）、underline（金线）、breathe（轻推），均为无框文字。
 只返回合法 JSON，不要 markdown 代码块，格式：
 {
   "coverMain": "4-7字主标题",
   "coverSub": "4-7字副标题",
   "sidebar": { "startCueId": 3, "items": [{ "code": "1", "name": "中国政法" }] },
   "edits": {
-    "11": { "railActive": [0], "railBadges": { "0": "T1" }, "upper": "中国政法大学^法学第一梯队", "style": "school", "motion": "scaleFade", "sfx": "温暖轻风铃", "spanEndCue": 12, "trigger": "中国政法", "highlight": "中国政法" }
+    "11": { "caption": "那中国政法大学呢", "railActive": [0], "railBadges": { "0": "T1" }, "upper": "中国政法大学^法学第一梯队", "style": "school", "motion": "scaleFade", "sfx": "温暖轻风铃", "spanEndCue": 12, "trigger": "中国政法", "highlight": "中国政法" }
   }
 }
 （注：非多校/多方案对比片请省略 \`sidebar\` 字段。）`;
@@ -856,9 +861,8 @@ ${cueLines}`;
       }
 
       const upper = typeof rawPatch.upper === "string" ? rawPatch.upper.trim() : "";
-      // Preserve exact spoken subtitle verbatim (only allow empty caption for solo `plain` punchlines!)
-      const rawCap = typeof rawPatch.caption === "string" ? rawPatch.caption.trim() : undefined;
-      const caption = rawCap === "" && rawPatch.style === "plain" ? "" : cue.text;
+      const caption = acceptCaptionCorrection(cue.text, rawPatch.caption, fullText);
+      patch.caption = caption;
       const style = VALID_STYLES.has(rawPatch.style as LiveClipStyle)
         ? (rawPatch.style as LiveClipStyle)
         : "plain";
@@ -871,6 +875,7 @@ ${cueLines}`;
       const pipCorner =
         rawPatch.pipCorner === "top-right" ? "top-right" : "bottom-right";
 
+      if (["stagger", "underline", "breathe"].includes(motion)) patch.motion = motion;
       if (upper) {
         let validStyle = style;
         let cleanUpper = upper;
@@ -911,6 +916,14 @@ ${cueLines}`;
             validStyle = parts.length > 2 ? "group" : "major";
           }
           cleanUpper = parts.slice(0, 6).join("|");
+        } else if (
+          validStyle === "plain" ||
+          validStyle === "major" ||
+          validStyle === "white" ||
+          validStyle === "cream" ||
+          validStyle === "yellow"
+        ) {
+          cleanUpper = upper.replace(/\s*\^\s*/g, " · ");
         }
 
         const isRichChart =
@@ -1597,6 +1610,8 @@ export async function renderFromLiveClipProject(input: {
 
     const page = await browser.newPage();
     try {
+      await page.addInitScript({ content: "window.semanticLines = " + semanticLines.toString() +
+        "; window.schoolNames = " + JSON.stringify([...listKnownCrestNames(), ...Object.keys(UNIVERSITY_ALIAS_MAP)]) });
       await page.goto(url, { waitUntil: "domcontentloaded" });
       await page.waitForFunction(() => (window as unknown as { ready?: boolean }).ready === true);
 
@@ -1714,6 +1729,10 @@ export async function renderFromLiveClipProject(input: {
           JSON.stringify(c!.railActive || []) !== JSON.stringify(prevC?.railActive || []);
         const railTransAnim = railChanged && c !== undefined && t - c.start >= 0 && t - c.start <= 0.24;
         const isAnim =
+          (c && t >= c.start && t < c.end && (
+            t >= c.end - 0.18 || c.motion === "breathe" ||
+            (["stagger", "underline"].includes(c.motion) && a >= 0 && a <= 0.65)
+          )) ||
           railIntroAnim ||
           railTransAnim ||
           (Boolean(c?.upper) &&
@@ -1751,10 +1770,11 @@ export async function renderFromLiveClipProject(input: {
   for (let i = 0; i < entries.length; i += 1) {
     const [n, name] = entries[i]!;
     const stop = i + 1 < entries.length ? entries[i + 1]![0] : frameCount;
-    listLines.push(`file '${name}'`);
+    listLines.push(`file '${name}'`, `option framerate ${fpsStr}`);
     listLines.push(`duration ${Math.max(0.01, (stop - n) / fps).toFixed(6)}`);
   }
   listLines.push(`file '${entries[entries.length - 1]![1]}'`);
+  listLines.push(`option framerate ${fpsStr}`);
   fs.writeFileSync(path.join(outRender, "list.txt"), listLines.join("\n"), "utf8");
 
   // Build video filter graph: base -> optional zoom -> optional mosaic -> LiveClip overlay -> optional rounded gold PiP speaker corner!
@@ -1974,7 +1994,7 @@ export function buildBaseFramingFilter(
 ): string {
   const b = beautyFilter ? `,${beautyFilter}` : "";
   if (framingPreset === "trim_right_poster") {
-    // Trims top livestream poster AND right-side vertical schedule strip (e.g. Liu Laoshi's studio camera)
+    // Trim the top livestream poster and right-side vertical schedule strip.
     return `crop=810:1104:0:816,scale=1080:-2:flags=lanczos,crop=1080:1104:0:(ih-1104)/2${b},pad=1080:1920:0:420:color=black,setsar=1`;
   }
   if (framingPreset === "clean_full") {

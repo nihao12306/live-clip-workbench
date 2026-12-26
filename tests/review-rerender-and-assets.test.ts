@@ -173,7 +173,7 @@ describe("Asset library provenance, 145 university crests & Route A covers", () 
       subHeadline: "最好出路！",
     });
     expect(html).toContain("white-space:nowrap");
-    expect(html).toContain("rgba(8, 10, 14, 0.42)");
+    expect(html).toContain("rgba(0, 0, 0, 0.42)");
     expect(html).toContain("data:image/jpeg;base64,BB==");
   });
 });

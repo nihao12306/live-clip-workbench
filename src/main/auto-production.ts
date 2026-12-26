@@ -20,6 +20,8 @@ import { formatAssetUsageSummary, type AssetProvenance } from "./asset-library";
 import { renderRouteACovers } from "./auto-production-cover";
 import {
   buildTimedSubtitleCues,
+  subtitleSrt,
+  correctedCue,
   buildWordAccurateCutSegments,
   type AccurateCutSegment,
   type WordTimingToken,
@@ -734,9 +736,8 @@ export async function runUpgradedProductionPipeline(
     }
 
     // 3. Build zero-drift balanced subtitle cues using measured per-segment durations
-    const { cues, srt, totalDurationSec } = buildTimedSubtitleCues(segments, actualDurations);
+    const { cues: originalCues, totalDurationSec } = buildTimedSubtitleCues(segments, actualDurations);
     const workSrt = path.join(workDir, "subtitles.srt");
-    fs.writeFileSync(workSrt, srt, "utf8");
 
     // 4. Plan LiveClip-0.3.0 display choreography (AI or smart deterministic fallback)
     onProgress?.({
@@ -747,7 +748,7 @@ export async function runUpgradedProductionPipeline(
     const plan = await planLiveClipDisplayJson({
       title,
       teacher,
-      cues,
+      cues: originalCues,
       blackBandMode,
       explicitMain: headline,
       explicitSub: subHeadline,
@@ -755,6 +756,10 @@ export async function runUpgradedProductionPipeline(
       llm,
     });
     if (signal?.aborted) throw new Error("出片任务已取消");
+
+    // Write the very same corrected captions that the renderer and review project use.
+    const cues = originalCues.map(cue => correctedCue(cue, plan.edits[String(cue.id)]?.caption));
+    fs.writeFileSync(workSrt, subtitleSrt(cues), "utf8");
 
     // 5. Render LiveClip-0.3.0 animated overlays + GPU composite + Route A white-outlined beauty covers!
     const portraitPng = path.join(workDir, "cover_portrait.png");
@@ -810,6 +815,7 @@ export async function runUpgradedProductionPipeline(
           browser,
           ffmpegBin,
           videoPath: roughMp4,
+          teacher, framingPreset,
           totalDurationSec,
           workDir,
           mainHeadline: plan.coverMain,
@@ -823,6 +829,10 @@ export async function runUpgradedProductionPipeline(
         });
         usedPersonCutout = coverRes.usedPersonCutout;
         coverMetaToSave = {
+          framingPreset,
+          portraitSource: coverRes.portraitSource,
+          portraitComplete: coverRes.portraitComplete,
+          portraitWarning: coverRes.portraitWarning,
           mainHeadline: plan.coverMain,
           subHeadline: plan.coverSub,
           beautyStrength: coverRes.beautyStrength,
@@ -849,46 +859,8 @@ export async function runUpgradedProductionPipeline(
       }
     }
 
-    // Fallback if browser unavailable
-    if (!fs.existsSync(finalWorkMp4)) {
-      const escapedSrt = workSrt.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
-      const fallbackFont = process.platform === "win32" ? "Microsoft YaHei" : "PingFang SC";
-      const subtitleStyle = `FontName=${fallbackFont},FontSize=14,Bold=1,PrimaryColour=&H00FAFAFA,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=72,MarginL=48,MarginR=48`;
-      const vf = blackBandMode
-        ? `crop=1080:1104:0:816,pad=1080:1920:0:420:color=black,subtitles='${escapedSrt}':force_style='${subtitleStyle}'`
-        : `subtitles='${escapedSrt}':force_style='${subtitleStyle}'`;
-      await execFileAsync(
-        ffmpegBin,
-        [
-          "-y",
-          "-loglevel",
-          "error",
-          "-i",
-          roughMp4,
-          "-vf",
-          vf,
-          "-af",
-          "loudnorm=I=-15:TP=-2:LRA=11",
-          "-c:v",
-          "libx264",
-          "-preset",
-          "veryfast",
-          "-crf",
-          "18",
-          "-c:a",
-          "aac",
-          "-b:a",
-          "192k",
-          "-movflags",
-          "+faststart",
-          finalWorkMp4,
-        ],
-        { timeout: 300_000, signal },
-      );
-      const rawFrame = path.join(workDir, "fallback_frame.jpg");
-      await execFileAsync(ffmpegBin, ["-y", "-ss", "1.5", "-i", roughMp4, "-frames:v", "1", rawFrame]);
-      await execFileAsync(ffmpegBin, ["-y", "-i", rawFrame, "-vf", "scale=1080:1440:force_original_aspect_ratio=increase,crop=1080:1440", portraitPng]);
-      await execFileAsync(ffmpegBin, ["-y", "-i", rawFrame, "-vf", "scale=1440:1080:force_original_aspect_ratio=increase,crop=1440:1080", landscapePng]);
+    if (!fs.existsSync(finalWorkMp4) || !fs.existsSync(portraitPng) || !fs.existsSync(landscapePng)) {
+      throw new Error("未生成完整成片与双封面，请检查 Edge 或 Chrome 后重试。");
     }
 
     // 6. Save all 4 files cleanly inside this clip's dedicated folder
@@ -919,8 +891,16 @@ export async function runUpgradedProductionPipeline(
         fs.renameSync(tmpBase, dstBase);
       }
       if (projectDataToSave) {
+        const person = path.join(workDir, "person.png");
+        if (fs.existsSync(person)) fs.copyFileSync(person, path.join(editableDir, "person.png"));
         const enriched = {
           ...projectDataToSave,
+          captionReview: {
+            source: plan.source,
+            changes: cues.flatMap((cue, i) => cue.text === originalCues[i]!.text ? [] : [{
+              id: cue.id, before: originalCues[i]!.text, after: cue.text
+            }]),
+          },
           ...(coverMetaToSave ? { coverConfig: coverMetaToSave } : {}),
         };
         fs.writeFileSync(

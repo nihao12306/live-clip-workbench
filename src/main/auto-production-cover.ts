@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  teacherPortraits,
   pickBackdropForTopic,
   type AssetProvenance,
   type CoverBackdropAsset,
@@ -155,45 +156,79 @@ export async function cutoutPersonWithWhiteOutline(input: {
   }
 }
 
-/**
- * Cross-platform 100% offline cover person cutout + skin-aware natural beauty + pure-white sticker outline.
- * Runs inside the already-open Chromium/Edge Playwright browser on Windows (zero Python/CUDA/internet needed).
- * Gracefully degrades to a soft studio portrait vignette + subtle white rim if background contrast is too low.
- */
+interface PortraitInfo {
+  complete: boolean;
+  redPoster: boolean;
+  coverage: number;
+}
+
+/** All model, graph and WASM reads are served from the installation. No HTTP listener or network fallback. */
+async function loadLocalSegmenter(page: any) {
+  const installed = path.join(resolveLiveClipAssetsDir(), "selfie");
+  const dir = fs.existsSync(installed) ? installed : path.resolve(__dirname, "../../node_modules/@mediapipe/selfie_segmentation");
+  if (!fs.existsSync(path.join(dir, "selfie_segmentation.tflite"))) {
+    throw new Error("本机缺少离线人像模型，请重新安装工作台。");
+  }
+  const origin = "https://segmentation.invalid/";
+  await page.route("**/*", async (route: any) => {
+    const url = route.request().url();
+    if (url === origin) return route.fulfill({contentType: "text/html", body: "<!doctype html><body></body>"});
+    const file = url.slice(origin.length);
+    if (!url.startsWith(origin) || !/^selfie_segmentation[\w.]*\.(wasm|binarypb|data|js|tflite)$/.test(file)) return route.abort();
+    return route.fulfill({path: path.join(dir, file)});
+  });
+  await page.goto(origin);
+  await page.addScriptTag({url: origin + "selfie_segmentation.js"});
+}
+
 export async function cutoutPersonCrossPlatformInBrowser(input: {
   browser: any;
   sourceFramePath: string;
   outputPngPath: string;
   strokePx?: number;
   beautyStrength?: number;
-}): Promise<boolean> {
-  if (!input.browser || !fs.existsSync(input.sourceFramePath)) return false;
-  const strokePx = Math.max(6, Math.min(28, Math.round(input.strokePx ?? 16)));
+  requireTransparent?: boolean;
+  localPicture?: boolean;
+}): Promise<PortraitInfo> {
+  const strokePx = Math.max(0, Math.min(28, Math.round(input.strokePx ?? 16)));
   const beauty = Math.max(0, Math.min(1, input.beautyStrength ?? 0.68));
   const srcDataUrl = fileToImageDataUrl(input.sourceFramePath);
-
-  const page = await input.browser.newPage({ viewport: { width: 1200, height: 1400 } });
+  const page = await input.browser.newPage({ offline: true, serviceWorkers: "block" });
   try {
-    const outB64: string = await page.evaluate(
-      async ({
-        dataUrl,
-        stroke,
-        beautyVal,
-      }: {
-        dataUrl: string;
-        stroke: number;
-        beautyVal: number;
+    if (!input.requireTransparent) await loadLocalSegmenter(page);
+    const result = await page.evaluate(
+      async ({dataUrl, stroke, beautyVal, requireAlpha, local}: {
+        dataUrl: string; stroke: number; beautyVal: number; requireAlpha: boolean; local: boolean;
       }) => {
         const img = new Image();
         img.src = dataUrl;
         await img.decode();
-
-        const sw = img.naturalWidth || 1080;
-        const sh = img.naturalHeight || 1920;
-        const isTall = sh > sw * 1.4;
-        const cropY = isTall ? Math.round(sh * 0.41) : Math.round(sh * 0.04);
-        const cropH = isTall ? Math.round(sh * 0.56) : Math.round(sh * 0.92);
-        const targetW = 760;
+        const sw = img.naturalWidth;
+        const sh = img.naturalHeight;
+        // Remove actual black bars, preserving the hairline on clean cameras.
+        const probe = document.createElement("canvas");
+        probe.width = 100; probe.height = 160;
+        const pc = probe.getContext("2d")!;
+        pc.drawImage(img, 0, 0, 100, 160);
+        const pixels = pc.getImageData(0, 0, 100, 160).data;
+        let red = 0, clear = 0, top = 160, bottom = 0;
+        for (let y = 0; y < 160; y++) {
+          let lit = 0;
+          for (let x = 0; x < 100; x++) {
+            const i = (y * 100 + x) * 4;
+            const r = pixels[i], g = pixels[i+1], b = pixels[i+2];
+            if (pixels[i+3] < 8) clear++;
+            if (r+g+b > 65) lit++;
+            if (x >= 78 && r > 145 && r > 1.65*g && r > 1.5*b) red++;
+          }
+          if (lit > 18) { top = Math.min(top, y); bottom = y+1; }
+        }
+        const hasAlpha = clear > 100;
+        if (requireAlpha && !hasAlpha) throw Error("图片没有透明底，请先选择完整的透明 PNG。");
+        const trim = !local && !hasAlpha && bottom - top > 40;
+        const cropY = trim ? Math.max(top / 160, sh > sw * 1.4 && top < 10 && bottom > 120 ? 0.36 : 0) * sh : 0;
+        const cropH = trim ? bottom * sh / 160 - cropY : sh;
+        const targetW = Math.min(1080, sw);
         const targetH = Math.round((cropH / sw) * targetW);
 
         const c = document.createElement("canvas");
@@ -251,119 +286,42 @@ export async function cutoutPersonCrossPlatformInBrowser(input: {
           ctx.putImageData(raw, 0, 0);
         }
 
-        // 2. Fast downscaled border-seeded studio background removal
-        const mw = 190;
-        const mh = Math.max(120, Math.round((targetH / targetW) * mw));
-        const mc = document.createElement("canvas");
-        mc.width = mw;
-        mc.height = mh;
-        const mctx = mc.getContext("2d", { willReadFrequently: true })!;
-        mctx.drawImage(c, 0, 0, mw, mh);
-        const md = mctx.getImageData(0, 0, mw, mh).data;
-
-        const samples: Array<[number, number, number]> = [];
-        for (let x = 0; x < mw; x += 6) {
-          const idx = x * 4;
-          samples.push([md[idx]!, md[idx + 1]!, md[idx + 2]!]);
-        }
-        for (let y = 0; y < Math.round(mh * 0.72); y += 6) {
-          const lIdx = y * mw * 4;
-          const rIdx = (y * mw + (mw - 1)) * 4;
-          samples.push([md[lIdx]!, md[lIdx + 1]!, md[lIdx + 2]!]);
-          samples.push([md[rIdx]!, md[rIdx + 1]!, md[rIdx + 2]!]);
-        }
-
-        const isBgColor = (idx: number): boolean => {
-          const r = md[idx]!;
-          const g = md[idx + 1]!;
-          const b = md[idx + 2]!;
-          for (let s = 0; s < samples.length; s += 1) {
-            const [sr, sg, sb] = samples[s]!;
-            const dr = r - sr;
-            const dg = g - sg;
-            const db = b - sb;
-            if (dr * dr + dg * dg + db * db < 1450) return true;
-          }
-          return false;
-        };
-
-        const bg = new Uint8Array(mw * mh);
-        const q = new Int32Array(mw * mh);
-        let head = 0;
-        let tail = 0;
-        const pushSeed = (x: number, y: number) => {
-          const p = y * mw + x;
-          if (bg[p]) return;
-          if (isBgColor(p * 4)) {
-            bg[p] = 1;
-            q[tail++] = p;
-          }
-        };
-        for (let x = 0; x < mw; x += 1) pushSeed(x, 0);
-        for (let y = 0; y < Math.round(mh * 0.75); y += 1) {
-          pushSeed(0, y);
-          pushSeed(mw - 1, y);
-        }
-
-        while (head < tail) {
-          const p = q[head++]!;
-          const x = p % mw;
-          const y = (p - x) / mw;
-          const neighbors = [
-            x > 0 ? p - 1 : -1,
-            x < mw - 1 ? p + 1 : -1,
-            y > 0 ? p - mw : -1,
-            y < mh - 1 ? p + mw : -1,
-          ];
-          for (const np of neighbors) {
-            if (np < 0 || bg[np]) continue;
-            const nx = np % mw;
-            const ny = (np - nx) / mw;
-            const inCenterCore =
-              nx > mw * 0.28 && nx < mw * 0.72 && ny > mh * 0.24 && ny < mh * 0.92;
-            if (inCenterCore) continue;
-            if (isBgColor(np * 4)) {
-              bg[np] = 1;
-              q[tail++] = np;
-            }
-          }
-        }
-
-        let fgCount = 0;
-        for (let i = 0; i < bg.length; i += 1) {
-          if (!bg[i]) fgCount += 1;
-        }
-        const fgRatio = fgCount / bg.length;
-        const cleanSilhouette = fgRatio >= 0.20 && fgRatio <= 0.88;
-
         const maskCanvas = document.createElement("canvas");
         maskCanvas.width = targetW;
         maskCanvas.height = targetH;
-        const mkCtx = maskCanvas.getContext("2d")!;
-
-        if (cleanSilhouette) {
-          const smallMask = document.createElement("canvas");
-          smallMask.width = mw;
-          smallMask.height = mh;
-          const smCtx = smallMask.getContext("2d")!;
-          const smImg = smCtx.createImageData(mw, mh);
-          for (let i = 0; i < bg.length; i += 1) {
-            const a = bg[i] ? 0 : 255;
-            smImg.data[i * 4] = 255;
-            smImg.data[i * 4 + 1] = 255;
-            smImg.data[i * 4 + 2] = 255;
-            smImg.data[i * 4 + 3] = a;
-          }
-          smCtx.putImageData(smImg, 0, 0);
-          mkCtx.filter = "blur(4px)";
-          mkCtx.drawImage(smallMask, 0, 0, targetW, targetH);
+        const mkCtx = maskCanvas.getContext("2d", {willReadFrequently:true})!;
+        if (hasAlpha) {
+          mkCtx.drawImage(c, 0, 0);
         } else {
-          mkCtx.fillStyle = "#FFFFFF";
-          mkCtx.beginPath();
-          mkCtx.ellipse(targetW * 0.5, targetH * 0.62, targetW * 0.43, targetH * 0.50, 0, 0, Math.PI * 2);
-          mkCtx.fill();
+          const Model = (window as any).SelfieSegmentation;
+          const model = new Model({locateFile: (file: string) => location.origin + "/" + file});
+          model.setOptions({modelSelection: 0, selfieMode: false});
+          model.onResults((r: {segmentationMask: CanvasImageSource}) => {
+            mkCtx.drawImage(r.segmentationMask, 0, 0, targetW, targetH);
+          });
+          try {
+            await model.send({image: c});
+          } finally {
+            await model.close();
+          }
         }
-
+        const matte = mkCtx.getImageData(0, 0, targetW, targetH);
+        let n = 0, x0 = targetW, x1 = 0, y0 = targetH, y1 = 0, edge = 0;
+        for (let j = 0; j < targetW * targetH; j++) {
+          const i = j*4+3;
+          const a = Math.max(0, Math.min(1, (matte.data[i]/255-.12)/.76));
+          if (!hasAlpha) matte.data[i] = Math.round(a*a*(3-2*a)*255);
+          if (matte.data[i] < 128) continue;
+          const x = j%targetW, y = Math.floor(j/targetW);
+          x0 = Math.min(x0,x); x1 = Math.max(x1,x);
+          y0 = Math.min(y0,y); y1 = Math.max(y1,y);
+          if (x === 0 || x === targetW-1) edge++;
+          n++;
+        }
+        const coverage = n/(targetW*targetH);
+        const complete = coverage > .075 && coverage < .90 && (x1-x0) > targetW*.2 &&
+          (y1-y0) > targetH*.42 && edge < targetH*.7 && y0 > 0;
+        mkCtx.putImageData(matte,0,0);
         const pad = stroke + 12;
         const out = document.createElement("canvas");
         out.width = targetW + pad * 2;
@@ -379,7 +337,7 @@ export async function cutoutPersonCrossPlatformInBrowser(input: {
         wmCtx.fillStyle = "#FFFFFF";
         wmCtx.fillRect(0, 0, targetW, targetH);
 
-        const steps = 24;
+        const steps = stroke ? 48 : 0;
         for (let k = 0; k < steps; k += 1) {
           const ang = (Math.PI * 2 * k) / steps;
           octx.drawImage(whiteMask, pad + Math.cos(ang) * stroke, pad + Math.sin(ang) * stroke);
@@ -390,20 +348,21 @@ export async function cutoutPersonCrossPlatformInBrowser(input: {
         personLayer.height = targetH;
         const pCtx = personLayer.getContext("2d")!;
         pCtx.drawImage(c, 0, 0);
-        pCtx.globalCompositeOperation = "destination-in";
-        pCtx.drawImage(maskCanvas, 0, 0);
+        if (!hasAlpha) pCtx.globalCompositeOperation = "destination-in";
+        if (!hasAlpha) pCtx.drawImage(maskCanvas, 0, 0);
 
         octx.drawImage(personLayer, pad, pad);
-        return out.toDataURL("image/png").split(",")[1] || "";
+        const final = document.createElement("canvas");
+        const margin = stroke ? stroke+2 : 4;
+        final.width = Math.max(1, x1-x0+1+2*margin);
+        final.height = Math.max(1, y1-y0+1+margin+(stroke ? 0 : 4));
+        final.getContext("2d")!.drawImage(out, margin-pad-x0, margin-pad-y0);
+        return {png: final.toDataURL("image/png").split(",")[1], complete, coverage, redPoster: red > 105};
       },
-      { dataUrl: srcDataUrl, stroke: strokePx, beautyVal: beauty },
+      {dataUrl: srcDataUrl, stroke: strokePx, beautyVal: beauty, requireAlpha: !!input.requireTransparent, local: !!input.localPicture},
     );
-
-    if (!outB64) return false;
-    fs.writeFileSync(input.outputPngPath, Buffer.from(outB64, "base64"));
-    return fs.existsSync(input.outputPngPath) && fs.statSync(input.outputPngPath).size > 2000;
-  } catch {
-    return false;
+    await fs.promises.writeFile(input.outputPngPath, Buffer.from(result.png, "base64"));
+    return {complete: result.complete, coverage: result.coverage, redPoster: result.redPoster};
   } finally {
     await page.close();
   }
@@ -433,7 +392,7 @@ function buildRealBackdropCss(input: {
       }
       .bg-mask{
         position:absolute;inset:0;
-        background:rgba(8, 10, 14, ${opacity.toFixed(2)});
+        background:rgba(0, 0, 0, ${opacity.toFixed(2)});
       }
       .bg-vignette{
         position:absolute;inset:0;
@@ -458,7 +417,14 @@ function buildRealBackdropCss(input: {
  * - Face-beauty-retouched shoulders-up teacher cutout with thick pure-white sticker outline (NO rectangular box!)
  * - Oblique pure-white subtitle with deep reddish-brown outer stroke (#3B1510)
  */
-export function buildRouteACoverHtml(input: {
+export interface CoverAdjustments {
+  personScale?: number;
+  personOffset?: number;
+  mainSizeDelta?: number;
+  subSizeDelta?: number;
+}
+
+export function buildRouteACoverHtml(input: CoverAdjustments & {
   orientation: "portrait" | "landscape";
   fontCss: string;
   cutoutDataUrl: string;
@@ -480,6 +446,12 @@ export function buildRouteACoverHtml(input: {
   } = input;
   const w = orientation === "portrait" ? 1080 : 1440;
   const h = orientation === "portrait" ? 1440 : 1080;
+  const clamp = (n: number | undefined, def: number, min: number, max: number) =>
+    Number.isFinite(n) ? Math.max(min, Math.min(n!, max)) : def;
+  const personCss = "transform-origin: center bottom;transform:translateX(" +
+    clamp(input.personOffset, 0, -240, 240) + "px) scale(" + clamp(input.personScale, 1, .65, 1.4) + ");";
+  const mainDelta = clamp(input.mainSizeDelta, 0, -32, 32);
+  const subDelta = clamp(input.subSizeDelta, 0, -32, 32);
   const h1 = escapeHtml(mainHeadline);
   const h2 = escapeHtml(subHeadline);
   const backdropCss = buildRealBackdropCss({
@@ -492,8 +464,8 @@ export function buildRouteACoverHtml(input: {
   const subLen = Math.max(1, Array.from(subHeadline).length);
 
   if (orientation === "portrait") {
-    const mainSize = Math.max(82, Math.min(188, Math.floor(940 / Math.max(4.6, mainLen))));
-    const subSize = Math.max(78, Math.min(144, Math.floor(920 / Math.max(4.8, subLen))));
+    const mainSize = Math.min(188, Math.floor(912 / Math.max(4.6, mainLen)));
+    const subSize = Math.min(144, Math.floor(896 / Math.max(4.8, subLen)));
     return `<!doctype html><html><head><meta charset="utf-8"><style>
       ${fontCss}
       *{box-sizing:border-box;margin:0;padding:0}
@@ -504,7 +476,7 @@ export function buildRouteACoverHtml(input: {
         position:absolute;top:64px;left:32px;right:32px;z-index:20;
         text-align:center;white-space:nowrap;
         font-family:"DouyinSans","AlibabaPuHuiTiHeavy","LiveUpper","PingFang SC","Microsoft YaHei",sans-serif;
-        font-size:${mainSize}px;font-weight:900;font-style:italic;line-height:1.12;letter-spacing:2px;
+        font-size:${mainSize + mainDelta}px;font-weight:900;font-style:italic;line-height:1.12;letter-spacing:2px;
         background:linear-gradient(180deg, #FFF5C6 0%, #F4CE75 56%, #E0A847 100%);
         -webkit-background-clip:text;-webkit-text-fill-color:transparent;
         filter:drop-shadow(0 8px 18px rgba(0,0,0,0.78)) drop-shadow(0 2px 4px rgba(0,0,0,0.62));
@@ -516,6 +488,7 @@ export function buildRouteACoverHtml(input: {
         display:flex;align-items:flex-end;justify-content:center;
       }
       .person-img{
+        ${personCss}
         max-width:100%;max-height:100%;width:auto;height:100%;
         object-fit:contain;object-position:center bottom;
         filter:drop-shadow(0 12px 30px rgba(0,0,0,0.52));
@@ -525,7 +498,7 @@ export function buildRouteACoverHtml(input: {
         position:absolute;bottom:175px;left:32px;right:32px;z-index:30;
         text-align:center;white-space:nowrap;
         font-family:"DouyinSans","AlibabaPuHuiTiHeavy","LiveUpper","PingFang SC","Microsoft YaHei",sans-serif;
-        font-size:${subSize}px;font-weight:900;font-style:italic;line-height:1.15;letter-spacing:2px;
+        font-size:${subSize + subDelta}px;font-weight:900;font-style:italic;line-height:1.15;letter-spacing:2px;
         color:#FFFFFF;
         -webkit-text-stroke:16px #3B1510;
         paint-order:stroke fill;
@@ -542,8 +515,8 @@ export function buildRouteACoverHtml(input: {
   }
 
   // Landscape 4:3 (1440×1080): Never wrap 1-char orphans; auto-fit clean single-line main & sub!
-  const mainSize = Math.max(76, Math.min(162, Math.floor(780 / Math.max(4.8, mainLen))));
-  const subSize = Math.max(72, Math.min(136, Math.floor(760 / Math.max(4.8, subLen))));
+  const mainSize = Math.min(156, Math.floor(694 / Math.max(4.8, mainLen)));
+  const subSize = Math.min(132, Math.floor(664 / Math.max(4.8, subLen)));
   return `<!doctype html><html><head><meta charset="utf-8"><style>
     ${fontCss}
     *{box-sizing:border-box;margin:0;padding:0}
@@ -557,7 +530,7 @@ export function buildRouteACoverHtml(input: {
     .title-main{
       white-space:nowrap;
       font-family:"DouyinSans","AlibabaPuHuiTiHeavy","LiveUpper","PingFang SC","Microsoft YaHei",sans-serif;
-      font-size:${mainSize}px;font-weight:900;font-style:italic;line-height:1.14;letter-spacing:2px;
+      font-size:${mainSize + mainDelta}px;font-weight:900;font-style:italic;line-height:1.14;letter-spacing:2px;
       background:linear-gradient(180deg, #FFF5C6 0%, #F4CE75 56%, #E0A847 100%);
       -webkit-background-clip:text;-webkit-text-fill-color:transparent;
       filter:drop-shadow(0 8px 18px rgba(0,0,0,0.78)) drop-shadow(0 2px 4px rgba(0,0,0,0.62));
@@ -565,7 +538,7 @@ export function buildRouteACoverHtml(input: {
     .title-sub{
       white-space:nowrap;
       font-family:"DouyinSans","AlibabaPuHuiTiHeavy","LiveUpper","PingFang SC","Microsoft YaHei",sans-serif;
-      font-size:${subSize}px;font-weight:900;font-style:italic;line-height:1.15;letter-spacing:2px;
+      font-size:${subSize + subDelta}px;font-weight:900;font-style:italic;line-height:1.15;letter-spacing:2px;
       color:#FFFFFF;
       -webkit-text-stroke:15px #3B1510;
       paint-order:stroke fill;
@@ -578,6 +551,7 @@ export function buildRouteACoverHtml(input: {
       display:flex;align-items:flex-end;justify-content:flex-end;
     }
     .person-img{
+        ${personCss}
       max-width:100%;max-height:100%;width:auto;height:100%;
       object-fit:contain;object-position:right bottom;
       filter:drop-shadow(0 12px 30px rgba(0,0,0,0.52));
@@ -595,6 +569,10 @@ export function buildRouteACoverHtml(input: {
 }
 
 export interface RenderRouteACoversResult {
+  cutoutPath: string;
+  portraitSource: "auto" | "library" | "local";
+  portraitComplete: boolean;
+  portraitWarning?: string;
   usedPersonCutout: boolean;
   sourceFramePath: string;
   candidatePaths: string[];
@@ -605,7 +583,10 @@ export interface RenderRouteACoversResult {
   maskOpacity: number;
 }
 
-export async function renderRouteACovers(input: {
+export async function renderRouteACovers(input: CoverAdjustments & {
+  teacher?: string;
+  framingPreset?: string;
+  portraitOverride?: {source: "local" | "library"; filePath: string};
   browser: any;
   ffmpegBin: string;
   videoPath: string;
@@ -661,28 +642,56 @@ export async function renderRouteACovers(input: {
     explicitBackdropPath: input.explicitBackdropPath,
   });
 
-  const cutoutPath = path.join(input.workDir, "person_cutout_white_outline.png");
-  let usedPersonCutout = await cutoutPersonWithWhiteOutline({
-    assetsDir,
-    sourceFramePath: bestFramePath,
-    outputPngPath: cutoutPath,
-    strokePx: 16,
-    beautyStrength,
-  });
-  if (!usedPersonCutout && input.browser) {
-    usedPersonCutout = await cutoutPersonCrossPlatformInBrowser({
-      browser: input.browser,
-      sourceFramePath: bestFramePath,
-      outputPngPath: cutoutPath,
-      strokePx: 16,
-      beautyStrength,
+  const cutoutPath = path.join(input.workDir, "person.png");
+  const outlined = path.join(input.workDir, "person_outline.png");
+  let portraitSource: RenderRouteACoversResult["portraitSource"] = input.portraitOverride?.source || "auto";
+  let portraitWarning: string | undefined;
+  const processPortrait = async (file: string, source: typeof portraitSource) => {
+    // Keep the macOS Vision path. Only add the white outline when composing the cover.
+    const native = source === "auto" && await cutoutPersonWithWhiteOutline({
+      assetsDir, sourceFramePath: file, outputPngPath: cutoutPath, strokePx: 0, beautyStrength
     });
+    return cutoutPersonCrossPlatformInBrowser({
+      browser: input.browser, sourceFramePath: native ? cutoutPath : file, outputPngPath: cutoutPath,
+      strokePx: 0, beautyStrength: native || source === "library" ? 0 : beautyStrength,
+      requireTransparent: native || source === "library", localPicture: source !== "auto"
+    });
+  };
+  let info: PortraitInfo | undefined;
+  try {
+    info = await processPortrait(input.portraitOverride?.filePath || bestFramePath, portraitSource);
+  } catch (err) {
+    if (portraitSource !== "auto") throw err;
   }
-
+  if (portraitSource === "auto" && (input.framingPreset === "trim_right_poster" || info?.redPoster || !info?.complete)) {
+    const library = await teacherPortraits(input.shareRootPath || "", input.teacher || "").catch(() => []);
+    const original = path.join(input.workDir, "original-person.png");
+    if (info) await fs.promises.copyFile(cutoutPath, original);
+    for (const file of library) {
+      try {
+        const candidate = await processPortrait(file, "library");
+        if (!candidate.complete) continue;
+        info = candidate;
+        portraitSource = "library";
+        break;
+      } catch { /* Ignore unreadable or opaque PNGs. Never search other teachers. */ }
+    }
+    if (portraitSource === "auto" && info) {
+      await fs.promises.copyFile(original, cutoutPath);
+      portraitWarning = "未找到同老师完整人像，请检查当前封面，或在封面页选择本地图片。";
+    }
+  }
+  if (!info || info.coverage < .04 || info.coverage > .96) {
+    throw new Error("未识别到完整人像，请在封面页换一帧、选择本地图片或补充该老师的透明 PNG。");
+  }
+  if (portraitSource === "library" && !info.complete) throw new Error("库内图片不完整，请换一张透明人像。");
+  if (!info.complete) portraitWarning = "人物可能残缺，请换一帧或选择本地完整人像。";
+  await cutoutPersonCrossPlatformInBrowser({
+    browser: input.browser, sourceFramePath: cutoutPath, outputPngPath: outlined,
+    requireTransparent: true, strokePx: 14, beautyStrength: 0
+  });
   const blurredSourceDataUrl = fileToImageDataUrl(bestFramePath);
-  const cutoutDataUrl = usedPersonCutout
-    ? fileToImageDataUrl(cutoutPath)
-    : blurredSourceDataUrl;
+  const cutoutDataUrl = fileToImageDataUrl(outlined);
   const backdropDataUrl = pickedBackdrop.backdrop
     ? fileToImageDataUrl(pickedBackdrop.backdrop.filePath)
     : undefined;
@@ -691,6 +700,7 @@ export async function renderRouteACovers(input: {
   try {
     await pPage.setContent(
       buildRouteACoverHtml({
+        ...input,
         orientation: "portrait",
         fontCss,
         cutoutDataUrl,
@@ -702,6 +712,7 @@ export async function renderRouteACovers(input: {
       }),
       { waitUntil: "load" },
     );
+    await pPage.evaluate(() => document.fonts.ready.then(() => true));
     await pPage.screenshot({ path: input.portraitOutPath });
   } finally {
     await pPage.close();
@@ -711,6 +722,7 @@ export async function renderRouteACovers(input: {
   try {
     await lPage.setContent(
       buildRouteACoverHtml({
+        ...input,
         orientation: "landscape",
         fontCss,
         cutoutDataUrl,
@@ -722,6 +734,7 @@ export async function renderRouteACovers(input: {
       }),
       { waitUntil: "load" },
     );
+    await lPage.evaluate(() => document.fonts.ready.then(() => true));
     await lPage.screenshot({ path: input.landscapeOutPath });
   } finally {
     await lPage.close();
@@ -738,7 +751,8 @@ export async function renderRouteACovers(input: {
     : undefined;
 
   return {
-    usedPersonCutout,
+    usedPersonCutout: true,
+    cutoutPath, portraitSource, portraitComplete: info.complete && !(portraitSource === "auto" && info.redPoster), portraitWarning,
     sourceFramePath: bestFramePath,
     candidatePaths,
     backdropUsed: pickedBackdrop.backdrop,

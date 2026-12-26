@@ -269,10 +269,14 @@ describe('导出到飞书后写入排期表（剪辑进度留空）并同步表�
   });
 
   it('排期表写入自动对齐唯一相似名、兜底上日历，并自动重试偶发限流失败（永久 20064 不重试）', async () => {
+    const shanghaiNow = new Date(Date.now() + 8 * 3600_000);
+    const todayIso = `${shanghaiNow.getUTCFullYear()}-${String(shanghaiNow.getUTCMonth() + 1).padStart(2, '0')}-${String(shanghaiNow.getUTCDate()).padStart(2, '0')}`;
+    const todaySlotMs = Date.parse(`${todayIso}T18:00:00+08:00`);
+    const tomorrowSlotMs = todaySlotMs + 24 * 3600_000;
     const scheduleRows: Array<{ record_id: string; fields: Record<string, unknown> }> = [
       {
         record_id: 'rec_miao_old',
-        fields: { 出镜老师: '江苏苗老师', 排期占用状态: '资料待补', 计划发布时间: Date.parse('2026-12-25T18:00:00+08:00') },
+        fields: { 出镜老师: '江苏苗老师', 排期占用状态: '资料待补', 计划发布时间: todaySlotMs },
       },
     ];
     let createAttempts = 0;
@@ -305,7 +309,7 @@ describe('导出到飞书后写入排期表（剪辑进度留空）并同步表�
     expect(res.scheduleSynced).toBe(true);
     expect(createAttempts).toBe(2);
     expect(scheduleRows[1].fields['出镜老师']).toBe('江苏苗老师');
-    expect(scheduleRows[1].fields['计划发布时间']).toBe(Date.parse('2026-12-26T18:00:00+08:00'));
+    expect(scheduleRows[1].fields['计划发布时间']).toBe(tomorrowSlotMs);
     expect(res.message).toContain('已自动对齐至「江苏苗老师」');
     expect(res.message).toContain('默认顺延');
     // Must not have added duplicate "苗老师" select option

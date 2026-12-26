@@ -38,7 +38,7 @@ function isValidHost(host: string): boolean {
  * injection-safe macOS & Windows representations.
  * Any accidentally pasted password (e.g. smb://user:pass@host/share) is stripped immediately.
  */
-export function parseShareRemoteUrl(rawInput: string): ParsedShareUrl | null {
+export function parseShareRemoteUrl(rawInput: string, platform: NodeJS.Platform = process.platform): ParsedShareUrl | null {
   const raw = String(rawInput || "").trim();
   if (!raw) return null;
 
@@ -89,7 +89,7 @@ export function parseShareRemoteUrl(rawInput: string): ParsedShareUrl | null {
 
   const macSmbUrl = `smb://${encodedUser}${host}${portSuffix}/${encodedShare}`;
   const displayUrl =
-    process.platform === "win32"
+    platform === "win32"
       ? `\\\\${host}\\${shareName}`
       : `smb://${user ? `${user}@` : ""}${host}${portSuffix}/${shareName}`;
   const winUncPath = `\\\\${host}\\${shareName}`;
@@ -108,10 +108,10 @@ export function parseShareRemoteUrl(rawInput: string): ParsedShareUrl | null {
 /**
  * Strips any accidental password from a share address before saving to settings.
  */
-export function sanitizeShareRemoteUrlForStorage(rawInput: string): string {
+export function sanitizeShareRemoteUrlForStorage(rawInput: string, platform: NodeJS.Platform = process.platform): string {
   const trimmed = String(rawInput || "").trim();
   if (!trimmed) return "";
-  const parsed = parseShareRemoteUrl(trimmed);
+  const parsed = parseShareRemoteUrl(trimmed, platform);
   if (!parsed) {
     // Strip user:pass@ pattern defensively even for unparseable text
     return trimmed.replace(/(smb:\/\/[^/@:\s]+):[^@\s]+@/i, "$1@");
@@ -123,7 +123,7 @@ export function sanitizeShareRemoteUrlForStorage(rawInput: string): string {
  * Parses macOS `mount` command output to find the SMB remote URL backing a local mount path.
  */
 export function parseMacOsMountOutput(mountOutput: string, targetPath: string): string | null {
-  const resolvedTarget = path.resolve(targetPath);
+  const resolvedTarget = path.posix.resolve(targetPath);
   const lines = String(mountOutput || "").split(/\r?\n/);
   let bestMatch: { mountPoint: string; remote: string } | null = null;
 
@@ -133,12 +133,12 @@ export function parseMacOsMountOutput(mountOutput: string, targetPath: string): 
     const [, rawSource, rawMountPoint, rawOpts] = match;
     if (!/\bsmbfs\b/i.test(rawOpts)) continue;
 
-    const mountPoint = path.resolve(rawMountPoint);
+    const mountPoint = path.posix.resolve(rawMountPoint);
     const isSameOrChild =
-      resolvedTarget === mountPoint || resolvedTarget.startsWith(`${mountPoint}${path.sep}`);
+      resolvedTarget === mountPoint || resolvedTarget.startsWith(`${mountPoint}/`);
     if (!isSameOrChild) continue;
 
-    const parsed = parseShareRemoteUrl(rawSource);
+    const parsed = parseShareRemoteUrl(rawSource, "darwin");
     if (!parsed) continue;
     if (!bestMatch || mountPoint.length > bestMatch.mountPoint.length) {
       bestMatch = { mountPoint, remote: parsed.displayUrl };
@@ -297,7 +297,7 @@ export class ShareStorageService {
 
   async reconnect(remoteUrlOverride?: string): Promise<ShareConnectionStatus> {
     if (remoteUrlOverride !== undefined) {
-      const cleaned = sanitizeShareRemoteUrlForStorage(remoteUrlOverride);
+      const cleaned = sanitizeShareRemoteUrlForStorage(remoteUrlOverride, this.deps.platform);
       this.settings.save({ clipShareRemoteUrl: cleaned });
     }
     return this.ensureConnected({
@@ -339,6 +339,7 @@ export class ShareStorageService {
       options.remoteUrlOverride !== undefined
         ? options.remoteUrlOverride
         : String(current.clipShareRemoteUrl ?? ""),
+      this.deps.platform,
     );
 
     if (!rootPath) {
@@ -433,7 +434,7 @@ export class ShareStorageService {
       return status;
     }
 
-    const parsed = parseShareRemoteUrl(remoteUrl);
+    const parsed = parseShareRemoteUrl(remoteUrl, this.deps.platform);
     if (!parsed) {
       const status: ShareConnectionStatus = {
         configured: true,
